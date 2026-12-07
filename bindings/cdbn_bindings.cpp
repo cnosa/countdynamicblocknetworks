@@ -156,72 +156,76 @@ PYBIND11_MODULE(_core, m) {
 
     // --- Chapter 3: Static Negative Binomial DC-SBM ---
     py::class_<cdbn::inference::PartitionMoveConfig>(m, "PartitionMoveConfig")
-    .def(py::init<>())
-    .def_readwrite("m_aux", &cdbn::inference::PartitionMoveConfig::m_aux)
-    .def_readwrite("n_rgsm_scans", &cdbn::inference::PartitionMoveConfig::n_rgsm_scans)
-    .def_readwrite("do_split_merge", &cdbn::inference::PartitionMoveConfig::do_split_merge);
+        .def(py::init<>())
+        .def_readwrite("m_aux", &cdbn::inference::PartitionMoveConfig::m_aux)
+        .def_readwrite("n_rgsm_scans", &cdbn::inference::PartitionMoveConfig::n_rgsm_scans)
+        .def_readwrite("do_split_merge", &cdbn::inference::PartitionMoveConfig::do_split_merge);
 
-py::class_<cdbn::inference::StaticDCSBMTrace>(m, "StaticDCSBMTrace")
-    .def_property_readonly("partitions", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        const py::ssize_t S = static_cast<py::ssize_t>(tr.partitions.size());
-        const py::ssize_t N = S > 0 ? static_cast<py::ssize_t>(tr.partitions[0].size()) : 0;
-        py::array_t<int> out({S, N});
-        auto buf = out.mutable_unchecked<2>();
-        for (py::ssize_t s = 0; s < S; ++s) {
-            for (py::ssize_t i = 0; i < N; ++i) buf(s, i) = tr.partitions[s][i];
-        }
-        return out;
-    })
-    .def_property_readonly("K", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        return py::array_t<int>(tr.K_trace.size(), tr.K_trace.data());
-    })
-    .def_property_readonly("a_out", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        const py::ssize_t S = static_cast<py::ssize_t>(tr.a_out_trace.size());
-        const py::ssize_t N = S > 0 ? static_cast<py::ssize_t>(tr.a_out_trace[0].size()) : 0;
-        py::array_t<double> out({S, N});
-        auto buf = out.mutable_unchecked<2>();
-        for (py::ssize_t s = 0; s < S; ++s) {
-            for (py::ssize_t i = 0; i < N; ++i) buf(s, i) = tr.a_out_trace[s][i];
-        }
-        return out;
-    })
-    .def_property_readonly("a_in", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        const py::ssize_t S = static_cast<py::ssize_t>(tr.a_in_trace.size());
-        const py::ssize_t N = S > 0 ? static_cast<py::ssize_t>(tr.a_in_trace[0].size()) : 0;
-        py::array_t<double> out({S, N});
-        auto buf = out.mutable_unchecked<2>();
-        for (py::ssize_t s = 0; s < S; ++s) {
-            for (py::ssize_t i = 0; i < N; ++i) buf(s, i) = tr.a_in_trace[s][i];
-        }
-        return out;
-    })
-    .def_property_readonly("A", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        py::list list_A;
-        for (std::size_t s = 0; s < tr.A_trace.size(); ++s) {
-            const py::ssize_t k = static_cast<py::ssize_t>(tr.K_trace[s]);
-            py::array_t<double> mat({k, k});
-            std::copy(tr.A_trace[s].begin(), tr.A_trace[s].end(), mat.mutable_data());
-            list_A.append(std::move(mat));
-        }
-        return list_A;
-    })
-    .def_property_readonly("r", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        return py::array_t<double>(tr.r_trace.size(), tr.r_trace.data());
-    })
-    .def_property_readonly("log_likelihood", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        return py::array_t<double>(tr.log_lik_trace.size(), tr.log_lik_trace.data());
-    })
-    .def_readonly("rgsm_accepted", &cdbn::inference::StaticDCSBMTrace::rgsm_accepted)
-    .def_readonly("rgsm_attempted", &cdbn::inference::StaticDCSBMTrace::rgsm_attempted)
-    .def_property_readonly("rgsm_acceptance_rate", [](const cdbn::inference::StaticDCSBMTrace& tr) {
-        return tr.rgsm_attempted > 0
-            ? static_cast<double>(tr.rgsm_accepted) / static_cast<double>(tr.rgsm_attempted)
-            : 0.0;
-    });
+    py::class_<cdbn::inference::StaticDCSBMTrace>(m, "StaticDCSBMTrace")
+        .def_property_readonly("partitions", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            const py::ssize_t S = static_cast<py::ssize_t>(tr.partitions.size());
+            const py::ssize_t N = S > 0 ? static_cast<py::ssize_t>(tr.partitions[0].size()) : 0;
+            py::array_t<int> out({S, N});
+            auto buf = out.mutable_unchecked<2>();
+            for (py::ssize_t s = 0; s < S; ++s) {
+                for (py::ssize_t i = 0; i < N; ++i) buf(s, i) = tr.partitions[s][i];
+            }
+            return out;
+        })
+        .def_property_readonly("K", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            return py::array_t<int>(tr.K_trace.size(), tr.K_trace.data());
+        })
+        .def_property_readonly("mu0", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            return py::array_t<double>(tr.mu0_trace.size(), tr.mu0_trace.data());
+        })
+        .def_property_readonly("a_out", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            const py::ssize_t S = static_cast<py::ssize_t>(tr.a_out_trace.size());
+            const py::ssize_t N = S > 0 ? static_cast<py::ssize_t>(tr.a_out_trace[0].size()) : 0;
+            py::array_t<double> out({S, N});
+            auto buf = out.mutable_unchecked<2>();
+            for (py::ssize_t s = 0; s < S; ++s) {
+                for (py::ssize_t i = 0; i < N; ++i) buf(s, i) = tr.a_out_trace[s][i];
+            }
+            return out;
+        })
+        .def_property_readonly("a_in", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            const py::ssize_t S = static_cast<py::ssize_t>(tr.a_in_trace.size());
+            const py::ssize_t N = S > 0 ? static_cast<py::ssize_t>(tr.a_in_trace[0].size()) : 0;
+            py::array_t<double> out({S, N});
+            auto buf = out.mutable_unchecked<2>();
+            for (py::ssize_t s = 0; s < S; ++s) {
+                for (py::ssize_t i = 0; i < N; ++i) buf(s, i) = tr.a_in_trace[s][i];
+            }
+            return out;
+        })
+        .def_property_readonly("A", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            py::list list_A;
+            for (std::size_t s = 0; s < tr.A_trace.size(); ++s) {
+                const py::ssize_t k = static_cast<py::ssize_t>(tr.K_trace[s]);
+                py::array_t<double> mat({k, k});
+                std::copy(tr.A_trace[s].begin(), tr.A_trace[s].end(), mat.mutable_data());
+                list_A.append(std::move(mat));
+            }
+            return list_A;
+        })
+        .def_property_readonly("r", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            return py::array_t<double>(tr.r_trace.size(), tr.r_trace.data());
+        })
+        .def_property_readonly("log_likelihood", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            return py::array_t<double>(tr.log_lik_trace.size(), tr.log_lik_trace.data());
+        })
+        .def_readonly("rgsm_accepted", &cdbn::inference::StaticDCSBMTrace::rgsm_accepted)
+        .def_readonly("rgsm_attempted", &cdbn::inference::StaticDCSBMTrace::rgsm_attempted)
+        .def_property_readonly("rgsm_acceptance_rate", [](const cdbn::inference::StaticDCSBMTrace& tr) {
+            return tr.rgsm_attempted > 0
+                ? static_cast<double>(tr.rgsm_accepted) / static_cast<double>(tr.rgsm_attempted)
+                : 0.0;
+        });
 
     py::class_<cdbn::inference::StaticDCSBMSampler>(m, "StaticDCSBMSampler")
         .def(py::init([](py::array_t<int64_t, py::array::c_style | py::array::forcecast> Y_arr,
-                         double gamma, double sigma_a, double mu_A, double sigma_A,
+                         double gamma, double sigma_a,
+                         double m0, double sigma_mu0, double sigma_A,
                          double a_r, double b_r, double initial_r,
                          cdbn::inference::PartitionMoveConfig move_cfg, std::uint64_t seed) {
                  if (Y_arr.ndim() != 2 || Y_arr.shape(0) != Y_arr.shape(1)) {
@@ -231,13 +235,17 @@ py::class_<cdbn::inference::StaticDCSBMTrace>(m, "StaticDCSBMTrace")
                  std::vector<int64_t> data(Y_arr.data(), Y_arr.data() + static_cast<std::size_t>(N) * N);
                  cdbn::data::NetworkTensor tensor = cdbn::data::NetworkTensor::from_2d_static(N, std::move(data));
                  return new cdbn::inference::StaticDCSBMSampler(
-                     tensor, gamma, sigma_a, mu_A, sigma_A, a_r, b_r, initial_r, move_cfg, seed);
+                     tensor, gamma, sigma_a, m0, sigma_mu0, sigma_A, a_r, b_r, initial_r, move_cfg, seed);
              }),
              py::arg("Y"), py::arg("gamma") = 0.5, py::arg("sigma_a") = 1.0,
-             py::arg("mu_A") = 0.0, py::arg("sigma_A") = 2.0,
+             py::arg("m0") = 0.0, py::arg("sigma_mu0") = 5.0, py::arg("sigma_A") = 2.0,
              py::arg("a_r") = 1.0, py::arg("b_r") = 1.0, py::arg("initial_r") = 1.0,
              py::arg("move_cfg") = cdbn::inference::PartitionMoveConfig{},
              py::arg("seed") = 42)
+        .def_property_readonly("N", &cdbn::inference::StaticDCSBMSampler::N)
+        .def_property_readonly("K", &cdbn::inference::StaticDCSBMSampler::K)
+        .def_property_readonly("mu0", &cdbn::inference::StaticDCSBMSampler::mu0)
+        .def_property_readonly("r", &cdbn::inference::StaticDCSBMSampler::r)
         .def("set_initial_partition", &cdbn::inference::StaticDCSBMSampler::set_initial_partition)
         .def("step_continuous_only", &cdbn::inference::StaticDCSBMSampler::step_continuous_only,
              py::call_guard<py::gil_scoped_release>())
@@ -245,7 +253,26 @@ py::class_<cdbn::inference::StaticDCSBMTrace>(m, "StaticDCSBMTrace")
              py::call_guard<py::gil_scoped_release>())
         .def("run", &cdbn::inference::StaticDCSBMSampler::run,
              py::arg("n_samples"), py::arg("burn_in") = 500, py::arg("thin") = 1,
-             py::call_guard<py::gil_scoped_release>());
+             py::call_guard<py::gil_scoped_release>())
+        .def("recover_multiplicative_parameters",
+             [](const cdbn::inference::StaticDCSBMSampler& sampler) {
+                 auto params = sampler.blocks().recover_multiplicative_parameters(
+                     sampler.partition(),
+                     sampler.degrees(),
+                     sampler.r()
+                 );
+                 const double exp_mu0 = std::exp(sampler.mu0());
+                 for (double& val : params.theta) {
+                     val *= exp_mu0;
+                 }
+
+                 py::dict result;
+                 result["K"] = params.K;
+                 result["kappa_out"] = params.kappa_out;
+                 result["kappa_in"] = params.kappa_in;
+                 result["theta"] = params.theta;
+                 return result;
+             });
 
     // --- Chapter 4 & Section 5.3: Multilayer, Dynamic & 4D Grid DC-SBM ---
     py::enum_<cdbn::predictors::PartitionIndexingMode>(m, "PartitionIndexingMode")

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -17,6 +18,7 @@
 #include "cdbn/partitions/gnedin_partition.hpp"
 #include "cdbn/predictors/block_effect.hpp"
 #include "cdbn/predictors/degree_effect.hpp"
+#include "cdbn/predictors/intercept_effect.hpp"
 
 namespace cdbn::inference {
 
@@ -34,9 +36,9 @@ struct PartitionMoveConfig {
 };
 
 /**
- * @brief Single-node Gibbs reallocation sweep via Neal's Algorithm 8 (Section 3.2.1, Step 4).
+ * @brief Single-node Gibbs reallocation sweep via Neal's Algorithm 8 (Section 3.2.1, Step 5).
  * Reallocates each node i in {0, ..., N-1} across active clusters and m_aux auxiliary
- * clusters under the Gnedin process predictive weights (Eq. 3.15), updating state.H incrementally.
+ * clusters under the Gnedin process predictive weights (Eq. 3.16), updating state.H incrementally.
  */
 template <typename RNG>
 inline void neal8_sweep(const data::NetworkTensor& Y,
@@ -593,12 +595,23 @@ inline bool rgsm_split_merge_move(const data::NetworkTensor& Y,
         return ll;
     };
 
-    // Initialize random launch allocation for S_nodes
+    // Preserve the current split allocation for merge moves; randomize only split moves.
+    std::vector<int> orig_split_label(N, -1);
+    if (!is_split) {
+        orig_split_label[i1] = 0;
+        orig_split_label[i2] = 1;
+        for (int m : S_nodes) {
+            orig_split_label[m] = (pi.assignment(m) == g1_orig) ? 0 : 1;
+        }
+    }
+
     std::vector<int> launch_label(N, -1);
     launch_label[i1] = 0;
     launch_label[i2] = 1;
     for (int m : S_nodes) {
-        launch_label[m] = (unif(rng) < 0.5) ? 0 : 1;
+        launch_label[m] = is_split
+            ? ((unif(rng) < 0.5) ? 0 : 1)
+            : orig_split_label[m];
     }
 
     detail::SplitBlockParams sp;
@@ -738,13 +751,6 @@ inline bool rgsm_split_merge_move(const data::NetworkTensor& Y,
         return true;
     } else {
         // Current state is split (g1_orig != g2_orig); propose merge into single cluster g
-        std::vector<int> orig_split_label(N, -1);
-        orig_split_label[i1] = 0;
-        orig_split_label[i2] = 1;
-        for (int m : S_nodes) {
-            orig_split_label[m] = (pi.assignment(m) == g1_orig) ? 0 : 1;
-        }
-
         sp.a_aa = blocks(g1_orig, g1_orig);
         sp.a_ab = blocks(g1_orig, g2_orig);
         sp.a_ba = blocks(g2_orig, g1_orig);
@@ -852,6 +858,7 @@ inline bool rgsm_split_merge_move(const data::NetworkTensor& Y,
 struct StaticDCSBMTrace {
     std::vector<std::vector<int>> partitions;
     std::vector<int> K_trace;
+    std::vector<double> mu0_trace;
     std::vector<std::vector<double>> a_out_trace;
     std::vector<std::vector<double>> a_in_trace;
     std::vector<std::vector<double>> A_trace;
@@ -862,15 +869,17 @@ struct StaticDCSBMTrace {
 };
 
 /**
- * @brief Hybrid Pólya–Gamma + CRT Data-Augmented MCMC Sampler for the Static NB DC-SBM
- * (Chapter 3, Algorithm 1, Eqs. 3.7–3.15) with initial continuous warm-up in K = 1.
+ * @brief Partially Collapsed Hybrid Pólya–Gamma + CRT Data-Augmented MCMC Sampler
+ * for the Static NB DC-SBM (Chapter 3, Algorithm 1, Eqs. 3.7–3.17)
+ * with initial continuous warm-up in K = 1.
  */
 class StaticDCSBMSampler {
 public:
     explicit StaticDCSBMSampler(const data::NetworkTensor& Y_input,
                                 double gamma = 0.5,
                                 double sigma_a = 1.0,
-                                double mu_A = 0.0,
+                                double m0 = 0.0,
+                                double sigma_mu0 = 5.0,
                                 double sigma_A = 2.0,
                                 double a_r = 1.0,
                                 double b_r = 1.0,
@@ -879,8 +888,9 @@ public:
                                 std::uint64_t seed = 42)
         : Y_((Y_input.L() == 1 && Y_input.T() == 1) ? Y_input : Y_input.project_IJ()),
           pi_(Y_.N(), gamma),
+          intercept_(1, 1, /*t_start=*/0, m0, sigma_mu0, /*sigma_alpha=*/1.0, /*sigma_delta=*/1.0),
           degrees_(Y_.N(), 1, sigma_a, /*per_layer=*/false),
-          blocks_(1, mu_A, sigma_A),
+          blocks_(1, /*mu_A=*/0.0, sigma_A),
           state_(Y_.N(), 1, 1, a_r, b_r, initial_r, /*t_start=*/0),
           move_cfg_(move_cfg),
           rng_(seed) {
@@ -892,52 +902,57 @@ public:
 
     int N() const noexcept { return Y_.N(); }
     int K() const noexcept { return pi_.K(); }
+    double mu0() const noexcept { return intercept_.mu0(); }
     double r() const noexcept { return state_.r(); }
 
     const partitions::GnedinPartition& partition() const noexcept { return pi_; }
+    const predictors::InterceptEffect& intercept() const noexcept { return intercept_; }
     const predictors::DegreeEffect& degrees() const noexcept { return degrees_; }
     const predictors::BlockEffect& blocks() const noexcept { return blocks_; }
     const AugmentationState& state() const noexcept { return state_; }
 
     void rebuild_predictor() {
         state_.reset_predictor(0.0);
+        intercept_.add_to_predictor(state_);
         degrees_.add_to_predictor(state_);
         blocks_.add_to_predictor(pi_, state_);
     }
 
     void set_initial_partition(const std::vector<int>& assignments) {
         pi_.set_assignments(assignments);
-        blocks_ = predictors::BlockEffect(pi_.K(), blocks_.mu_A(), blocks_.sigma_A());
+        blocks_ = predictors::BlockEffect(pi_.K(), /*mu_A=*/0.0, blocks_.sigma_A());
         rebuild_predictor();
     }
 
     /**
-     * @brief Updates continuous parameters (Omega, A, a_out, a_in, L, r) holding the
+     * @brief Updates continuous parameters (Omega, mu_0, A, a_out, a_in, L, r) holding the
      * current partition fixed (used during initial K = 1 warm-up).
      */
     void step_continuous_only() {
-        state_.sample_polya_gamma(Y_, rng_);
-        blocks_.update(Y_, pi_, state_, rng_);
-        degrees_.update(Y_, state_, rng_);
+        step_pg_and_linear_params();
         state_.sample_crt_and_dispersion(Y_, rng_);
     }
 
     /**
-     * @brief Executes one full Gibbs iteration (continuous updates + Neal 8 + RGSM).
+     * @brief Executes one full Gibbs iteration matching Chapter 3, Algorithm 1:
+     * (1) PG weights, (2) mu_0, (3) A, (4) constrained a_out & a_in,
+     * (5) Neal 8 + RGSM partition updates, (6) marginalize Omega and sample L & r.
      * @return true if the global RGSM proposal was accepted.
      */
     bool step() {
-        step_continuous_only();
+        step_pg_and_linear_params();
         neal8_sweep(Y_, pi_, blocks_, state_, move_cfg_.m_aux, rng_);
+        bool accepted = false;
         if (move_cfg_.do_split_merge) {
-            return rgsm_split_merge_move(Y_, pi_, blocks_, state_, move_cfg_.n_rgsm_scans, rng_);
+            accepted = rgsm_split_merge_move(Y_, pi_, blocks_, state_, move_cfg_.n_rgsm_scans, rng_);
         }
-        return false;
+        state_.sample_crt_and_dispersion(Y_, rng_);
+        return accepted;
     }
 
     /**
      * @brief Runs the full MCMC chain with an initial continuous warm-up in K = 1
-     * so degree propensities stabilize before partition moves begin.
+     * so global intercept and degree propensities stabilize before partition moves begin.
      */
     StaticDCSBMTrace run(int n_samples, int burn_in = 1000, int thin = 1) {
         if (n_samples < 1 || burn_in < 0 || thin < 1) {
@@ -966,6 +981,7 @@ public:
         // Phase 3: Posterior sampling
         trace.partitions.reserve(n_samples);
         trace.K_trace.reserve(n_samples);
+        trace.mu0_trace.reserve(n_samples);
         trace.a_out_trace.reserve(n_samples);
         trace.a_in_trace.reserve(n_samples);
         trace.A_trace.reserve(n_samples);
@@ -984,6 +1000,7 @@ public:
             if ((s + 1) % thin == 0) {
                 trace.partitions.push_back(pi_.assignments());
                 trace.K_trace.push_back(pi_.K());
+                trace.mu0_trace.push_back(intercept_.mu0());
                 trace.a_out_trace.push_back(degrees_.raw_out());
                 trace.a_in_trace.push_back(degrees_.raw_in());
                 trace.A_trace.push_back(blocks_.raw_matrix());
@@ -996,8 +1013,16 @@ public:
     }
 
 private:
+    void step_pg_and_linear_params() {
+        state_.sample_polya_gamma(Y_, rng_);
+        intercept_.update(Y_, state_, rng_);
+        blocks_.update(Y_, pi_, state_, rng_);
+        degrees_.update(Y_, state_, rng_);
+    }
+
     data::NetworkTensor Y_;
     partitions::GnedinPartition pi_;
+    predictors::InterceptEffect intercept_;
     predictors::DegreeEffect degrees_;
     predictors::BlockEffect blocks_;
     AugmentationState state_;
