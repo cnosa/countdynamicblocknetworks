@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -12,6 +13,7 @@
 
 #include "cdbn/data/network_tensor.hpp"
 #include "cdbn/inference/augmentation.hpp"
+#include "cdbn/inference/grid_sbm_sampler.hpp"
 #include "cdbn/inference/partition_moves.hpp"
 #include "cdbn/partitions/gnedin_partition.hpp"
 #include "cdbn/predictors/array_normal_shock.hpp"
@@ -112,7 +114,7 @@ struct TensorRegressionTrace {
 
 /**
  * @brief Block-wise Polya-Gamma & CRT Gibbs sampler for Chapter 5 models
- * (Sections 5.1, 5.2, 5.3, and 5.4).
+ * (Sections 5.1, 5.2, 5.3, and 5.4), enforcing sum_{g,k} A^{(l,t)}_{g,k} = 0.
  */
 class TensorRegressionSampler {
 public:
@@ -126,7 +128,7 @@ public:
           degrees_(Y.N(), 1, cfg.sigma_a, false),
           intercept_(Y.L(), Y.T(), cfg.t_start, cfg.m0, cfg.sigma_mu0, cfg.sigma_alpha, cfg.sigma_delta),
           grid_blocks_(Y.N(), Y.L(), Y.T(), predictors::PartitionIndexingMode::PerTime,
-                       cfg.gamma, cfg.mu_A, cfg.sigma_A, cfg.t_start),
+                       cfg.gamma, 0.0, cfg.sigma_A, cfg.t_start),
           psi_T_(partitions::calibrate_psi_time(Y.N(), cfg.c_T)),
           rng_(seed) {
         if (cfg_.use_mltr && cfg_.use_block_mltr) {
@@ -379,403 +381,56 @@ private:
     }
 
     /**
-     * @brief Updates time-indexed partitions Pi_t (t >= t_start) paired with slice block matrices
-     * A^{(l,t)} under the causal Markovian CPP prior (Eq. 2.15), including auxiliary exchange moves
-     * for Z(Pi_t, psi_T) when t < T - 1.
+     * @brief Updates time-indexed partitions Pi_t (t >= t_start) paired with zero-sum slice
+     * block matrices A^{(l,t)} under the causal Markovian CPP prior (Eq. 2.15), including
+     * auxiliary exchange moves for Z(Pi_t, psi_T) when t < T - 1.
      */
     void update_causal_time_partitions_with_blocks() {
         const int N = Y_.N();
         const int L = Y_.L();
         const int T = Y_.T();
 
+        std::vector<int> all_layers(L);
+        std::iota(all_layers.begin(), all_layers.end(), 0);
+
         for (int t = cfg_.t_start; t < T; ++t) {
             auto& pi_t = grid_blocks_.partition(t);
-            const partitions::GnedinPartition* pi_prev = (t > 0) ? &grid_blocks_.partition(t - 1) : nullptr;
-            const partitions::GnedinPartition* pi_next = (t + 1 < T) ? &grid_blocks_.partition(t + 1) : nullptr;
+            const partitions::GnedinPartition* pi_prev =
+                (t > cfg_.t_start) ? &grid_blocks_.partition(t - 1) : nullptr;
+            const partitions::GnedinPartition* pi_next =
+                (t + 1 < T) ? &grid_blocks_.partition(t + 1) : nullptr;
 
-            if (L == 1) {
-                data::NetworkTensor Y_lt(N, 1, 1);
-                AugmentationState st_lt(N, 1, 1, cfg_.a_r, cfg_.b_r, state_.r(), 0);
-                for (int i = 0; i < N; ++i) {
-                    for (int j = 0; j < N; ++j) {
-                        if (i == j) {
-                            continue;
-                        }
-                        Y_lt(i, j, 0, 0) = Y_(i, j, 0, t);
-                        st_lt.H(i, j, 0, 0) = state_.H(i, j, 0, t);
-                        st_lt.omega(i, j, 0, 0) = state_.omega(i, j, 0, t);
-                    }
-                }
-
-                auto neal8_penalty = [&](int node_i, int cand_k) -> double {
-                    if (psi_T_ <= 0.0) {
-                        return 0.0;
-                    }
-                    double pen = 0.0;
-                    if (pi_prev != nullptr) {
-                        partitions::ReducedContingencyTable h_prev(pi_t, *pi_prev, node_i);
-                        pen -= psi_T_ * h_prev.delta_vi_relative_to_new(
-                            cand_k, pi_prev->assignment(node_i));
-                    }
-                    if (pi_next != nullptr) {
-                        partitions::ReducedContingencyTable h_next(pi_t, *pi_next, node_i);
-                        pen -= psi_T_ * h_next.delta_vi_relative_to_new(
-                            cand_k, pi_next->assignment(node_i));
-                    }
-                    return pen;
-                };
-
-                auto sm_penalty = [&](const partitions::GnedinPartition& pi_new,
-                                      const partitions::GnedinPartition& pi_old) -> double {
-                    if (psi_T_ <= 0.0) {
-                        return 0.0;
-                    }
-                    double diff = 0.0;
-                    if (pi_prev != nullptr) {
-                        diff -= psi_T_ * (partitions::variation_of_information(pi_new, *pi_prev) -
-                                          partitions::variation_of_information(pi_old, *pi_prev));
-                    }
-                    if (pi_next != nullptr) {
-                        diff -= psi_T_ * (partitions::variation_of_information(*pi_next, pi_new) -
-                                          partitions::variation_of_information(*pi_next, pi_old));
-                    }
-                    return diff;
-                };
-
-                auto& A_0t = grid_blocks_.slice_block(0, t);
-                neal8_sweep(Y_lt, pi_t, A_0t, st_lt, cfg_.move_cfg.m_aux, rng_, neal8_penalty);
-                if (cfg_.move_cfg.do_split_merge) {
-                    ++rgsm_attempted_;
-                    if (rgsm_split_merge_move(Y_lt, pi_t, A_0t, st_lt,
-                                              cfg_.move_cfg.n_rgsm_scans, rng_, sm_penalty)) {
-                        ++rgsm_accepted_;
-                    }
-                }
-
-                for (int i = 0; i < N; ++i) {
-                    for (int j = 0; j < N; ++j) {
-                        if (i != j) {
-                            state_.H(i, j, 0, t) = st_lt.H(i, j, 0, 0);
-                        }
-                    }
-                }
-            } else {
-                update_multilayer_shared_t_partition(t, pi_t, pi_prev, pi_next);
+            std::vector<std::pair<int, int>> slices_t;
+            slices_t.reserve(L);
+            for (int l = 0; l < L; ++l) {
+                slices_t.emplace_back(l, t);
             }
 
-            // Auxiliary exchange move for intractable Z(pi_t, psi_T) when t < T - 1
-            if (psi_T_ > 0.0 && pi_next != nullptr) {
-                std::uniform_int_distribution<int> node_dist(0, N - 1);
-                const int node_i = node_dist(rng_);
-
-                partitions::GnedinPartition pi_prop = pi_t;
-                const partitions::RemoveResult rem = pi_prop.remove_node(node_i);
-                const int K_rem = pi_prop.K();
-                std::uniform_int_distribution<int> cand_dist(0, K_rem);
-                const int cand_k = cand_dist(rng_);
-                const bool opened_new = pi_prop.assign_node(node_i, cand_k);
-
-                std::vector<std::vector<double>> aux_out(L, std::vector<double>(K_rem, cfg_.mu_A));
-                std::vector<std::vector<double>> aux_in(L, std::vector<double>(K_rem, cfg_.mu_A));
-                std::vector<double> aux_self(L, cfg_.mu_A);
-                if (opened_new) {
-                    std::normal_distribution<double> prior_A(cfg_.mu_A, cfg_.sigma_A);
-                    for (int l = 0; l < L; ++l) {
-                        for (int c = 0; c < K_rem; ++c) {
-                            aux_out[l][c] = prior_A(rng_);
-                            aux_in[l][c] = prior_A(rng_);
-                        }
-                        aux_self[l] = prior_A(rng_);
-                    }
-                }
-
-                const int g_curr_i = pi_t.assignment(node_i);
-                double log_lik_diff = 0.0;
-                for (int j = 0; j < N; ++j) {
-                    if (j == node_i) {
-                        continue;
-                    }
-                    const int g_curr_j = pi_t.assignment(j);
-                    const int g_prop_j = pi_prop.assignment(j);
-                    for (int l = 0; l < L; ++l) {
-                        const auto& A_lt = grid_blocks_.slice_block(l, t);
-                        const double a_curr_ij = A_lt(g_curr_i, g_curr_j);
-                        const double a_curr_ji = A_lt(g_curr_j, g_curr_i);
-
-                        const double h_base_ij = state_.H(node_i, j, l, t) - a_curr_ij;
-                        const double h_base_ji = state_.H(j, node_i, l, t) - a_curr_ji;
-
-                        double a_prop_ij = 0.0;
-                        double a_prop_ji = 0.0;
-                        if (opened_new) {
-                            a_prop_ij = aux_out[l][g_prop_j];
-                            a_prop_ji = aux_in[l][g_prop_j];
-                        } else {
-                            const int r_old_i = (rem.cluster_removed && cand_k == rem.old_cluster)
-                                ? rem.swapped_from : cand_k;
-                            const int r_old_j = (rem.cluster_removed && g_prop_j == rem.old_cluster)
-                                ? rem.swapped_from : g_prop_j;
-                            a_prop_ij = A_lt(r_old_i, r_old_j);
-                            a_prop_ji = A_lt(r_old_j, r_old_i);
-                        }
-
-                        const double h_prop_ij = h_base_ij + a_prop_ij;
-                        const double h_prop_ji = h_base_ji + a_prop_ji;
-                        const double h_curr_ij = state_.H(node_i, j, l, t);
-                        const double h_curr_ji = state_.H(j, node_i, l, t);
-
-                        const double w_ij = state_.omega(node_i, j, l, t);
-                        const double z_ij = state_.z(node_i, j, l, t, Y_);
-                        const double w_ji = state_.omega(j, node_i, l, t);
-                        const double z_ji = state_.z(j, node_i, l, t, Y_);
-
-                        const double ll_prop = (z_ij * h_prop_ij - 0.5 * w_ij * h_prop_ij * h_prop_ij) +
-                                               (z_ji * h_prop_ji - 0.5 * w_ji * h_prop_ji * h_prop_ji);
-                        const double ll_curr = (z_ij * h_curr_ij - 0.5 * w_ij * h_curr_ij * h_curr_ij) +
-                                               (z_ji * h_curr_ji - 0.5 * w_ji * h_curr_ji * h_curr_ji);
-                        log_lik_diff += (ll_prop - ll_curr);
-                    }
-                }
-
-                double log_prior_diff = pi_prop.log_eppf() - pi_t.log_eppf();
+            std::vector<const partitions::GnedinPartition*> nbrs;
+            std::vector<double> strengths;
+            if (psi_T_ > 0.0) {
                 if (pi_prev != nullptr) {
-                    log_prior_diff -= psi_T_ * (partitions::variation_of_information(pi_prop, *pi_prev) -
-                                                partitions::variation_of_information(pi_t, *pi_prev));
+                    nbrs.push_back(pi_prev);
+                    strengths.push_back(psi_T_);
                 }
-                log_prior_diff -= psi_T_ * (partitions::variation_of_information(*pi_next, pi_prop) -
-                                            partitions::variation_of_information(*pi_next, pi_t));
-
-                const partitions::GnedinPartition pi_aux =
-                    partitions::GnedinPartition::sample_prior(N, cfg_.gamma, rng_);
-                const double log_exch =
-                    -psi_T_ * (partitions::variation_of_information(pi_aux, pi_t) -
-                               partitions::variation_of_information(pi_aux, pi_prop));
-
-                std::uniform_real_distribution<double> unif(0.0, 1.0);
-                if (std::log(std::max(1e-300, unif(rng_))) < (log_lik_diff + log_prior_diff + log_exch)) {
-                    for (int j = 0; j < N; ++j) {
-                        if (j == node_i) {
-                            continue;
-                        }
-                        const int g_curr_j = pi_t.assignment(j);
-                        for (int l = 0; l < L; ++l) {
-                            const auto& A_lt = grid_blocks_.slice_block(l, t);
-                            state_.H(node_i, j, l, t) -= A_lt(g_curr_i, g_curr_j);
-                            state_.H(j, node_i, l, t) -= A_lt(g_curr_j, g_curr_i);
-                        }
-                    }
-
-                    pi_t = std::move(pi_prop);
-                    for (int l = 0; l < L; ++l) {
-                        auto& A_lt = grid_blocks_.slice_block(l, t);
-                        if (rem.cluster_removed) {
-                            A_lt.on_cluster_removed(rem);
-                        }
-                        if (opened_new) {
-                            A_lt.on_cluster_added(aux_out[l], aux_in[l], aux_self[l]);
-                        }
-                    }
-
-                    const int g_new_i = pi_t.assignment(node_i);
-                    for (int j = 0; j < N; ++j) {
-                        if (j == node_i) {
-                            continue;
-                        }
-                        const int g_new_j = pi_t.assignment(j);
-                        for (int l = 0; l < L; ++l) {
-                            const auto& A_lt = grid_blocks_.slice_block(l, t);
-                            state_.H(node_i, j, l, t) += A_lt(g_new_i, g_new_j);
-                            state_.H(j, node_i, l, t) += A_lt(g_new_j, g_new_i);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * @brief Multi-layer partition update at time t when L > 1 and Pi_t is shared across layers.
-     */
-    void update_multilayer_shared_t_partition(int t,
-                                              partitions::GnedinPartition& pi_t,
-                                              const partitions::GnedinPartition* pi_prev,
-                                              const partitions::GnedinPartition* pi_next) {
-        const int N = Y_.N();
-        const int L = Y_.L();
-        std::uniform_real_distribution<double> unif(0.0, 1.0);
-        std::normal_distribution<double> std_norm(0.0, 1.0);
-        const double mu_A = cfg_.mu_A;
-        const double sigma_A = cfg_.sigma_A;
-
-        for (int i = 0; i < N; ++i) {
-            const int old_g = pi_t.assignment(i);
-            const bool was_singleton = (pi_t.cluster_size(old_g) == 1);
-
-            std::vector<std::vector<double>> saved_out(L);
-            std::vector<std::vector<double>> saved_in(L);
-            std::vector<double> saved_self(L, mu_A);
-
-            if (was_singleton) {
-                const int K_old = pi_t.K();
-                for (int l = 0; l < L; ++l) {
-                    const auto& A_lt = grid_blocks_.slice_block(l, t);
-                    saved_self[l] = A_lt(old_g, old_g);
-                    for (int c = 0; c < K_old; ++c) {
-                        if (c == old_g) {
-                            continue;
-                        }
-                        saved_out[l].push_back(A_lt(old_g, c));
-                        saved_in[l].push_back(A_lt(c, old_g));
-                    }
+                if (pi_next != nullptr) {
+                    nbrs.push_back(pi_next);
+                    strengths.push_back(psi_T_);
                 }
             }
 
-            // Subtract node i's current block contributions from state_.H
-            for (int j = 0; j < N; ++j) {
-                if (i == j) {
-                    continue;
-                }
-                const int gj = pi_t.assignment(j);
-                for (int l = 0; l < L; ++l) {
-                    const auto& A_lt = grid_blocks_.slice_block(l, t);
-                    state_.H(i, j, l, t) -= A_lt(old_g, gj);
-                    state_.H(j, i, l, t) -= A_lt(gj, old_g);
-                }
+            if (cfg_.move_cfg.do_split_merge && N >= 2) {
+                ++rgsm_attempted_;
+            }
+            if (update_grid_partition(
+                    Y_, grid_blocks_, t, slices_t, state_, cfg_.move_cfg, rng_, nbrs, strengths)) {
+                ++rgsm_accepted_;
             }
 
-            std::unique_ptr<partitions::ReducedContingencyTable> h_prev;
-            std::unique_ptr<partitions::ReducedContingencyTable> h_next;
-            if (psi_T_ > 0.0 && pi_prev != nullptr) {
-                h_prev = std::make_unique<partitions::ReducedContingencyTable>(pi_t, *pi_prev, i);
-            }
             if (psi_T_ > 0.0 && pi_next != nullptr) {
-                h_next = std::make_unique<partitions::ReducedContingencyTable>(pi_t, *pi_next, i);
-            }
-
-            const partitions::RemoveResult rem = pi_t.remove_node(i);
-            if (rem.cluster_removed) {
-                for (int l = 0; l < L; ++l) {
-                    grid_blocks_.slice_block(l, t).on_cluster_removed(rem);
-                }
-            }
-
-            const int K_rem = pi_t.K();
-            const int m_aux = cfg_.move_cfg.m_aux;
-            const int n_cand = K_rem + m_aux;
-
-            // Draw auxiliary block parameters for candidate new clusters
-            std::vector<std::vector<std::vector<double>>> aux_out(
-                m_aux, std::vector<std::vector<double>>(L, std::vector<double>(K_rem, mu_A)));
-            std::vector<std::vector<std::vector<double>>> aux_in(
-                m_aux, std::vector<std::vector<double>>(L, std::vector<double>(K_rem, mu_A)));
-            std::vector<std::vector<double>> aux_self(m_aux, std::vector<double>(L, mu_A));
-
-            for (int m = 0; m < m_aux; ++m) {
-                for (int l = 0; l < L; ++l) {
-                    if (m == 0 && was_singleton) {
-                        aux_self[m][l] = saved_self[l];
-                        int idx_c = 0;
-                        for (int c = 0; c < K_rem; ++c) {
-                            if (rem.cluster_removed && rem.swapped_from != old_g && c == old_g) {
-                                aux_out[m][l][c] = saved_out[l].back();
-                                aux_in[m][l][c] = saved_in[l].back();
-                            } else {
-                                aux_out[m][l][c] = saved_out[l][idx_c];
-                                aux_in[m][l][c] = saved_in[l][idx_c];
-                                ++idx_c;
-                            }
-                        }
-                    } else {
-                        aux_self[m][l] = mu_A + sigma_A * std_norm(rng_);
-                        for (int c = 0; c < K_rem; ++c) {
-                            aux_out[m][l][c] = mu_A + sigma_A * std_norm(rng_);
-                            aux_in[m][l][c] = mu_A + sigma_A * std_norm(rng_);
-                        }
-                    }
-                }
-            }
-
-            std::vector<double> log_weights(n_cand, 0.0);
-            const double exist_factor = static_cast<double>(N - 1 - K_rem) + cfg_.gamma;
-            const double new_weight =
-                (static_cast<double>(K_rem) * (static_cast<double>(K_rem) - cfg_.gamma)) /
-                static_cast<double>(m_aux);
-
-            for (int cand = 0; cand < n_cand; ++cand) {
-                double lw = (cand < K_rem)
-                    ? std::log(static_cast<double>(pi_t.cluster_size(cand) + 1) * exist_factor)
-                    : std::log(std::max(1e-300, new_weight));
-
-                if (h_prev) {
-                    lw -= psi_T_ * h_prev->delta_vi_relative_to_new(cand, pi_prev->assignment(i));
-                }
-                if (h_next) {
-                    lw -= psi_T_ * h_next->delta_vi_relative_to_new(cand, pi_next->assignment(i));
-                }
-
-                for (int j = 0; j < N; ++j) {
-                    if (i == j) {
-                        continue;
-                    }
-                    const int gj = pi_t.assignment(j);
-                    for (int l = 0; l < L; ++l) {
-                        const auto& A_lt = grid_blocks_.slice_block(l, t);
-                        const double a_ij = (cand < K_rem) ? A_lt(cand, gj) : aux_out[cand - K_rem][l][gj];
-                        const double a_ji = (cand < K_rem) ? A_lt(gj, cand) : aux_in[cand - K_rem][l][gj];
-
-                        const double h_ij = state_.H(i, j, l, t) + a_ij;
-                        const double h_ji = state_.H(j, i, l, t) + a_ji;
-                        const double w_ij = state_.omega(i, j, l, t);
-                        const double z_ij = state_.z(i, j, l, t, Y_);
-                        const double w_ji = state_.omega(j, i, l, t);
-                        const double z_ji = state_.z(j, i, l, t, Y_);
-
-                        lw += (z_ij * h_ij - 0.5 * w_ij * h_ij * h_ij) +
-                              (z_ji * h_ji - 0.5 * w_ji * h_ji * h_ji);
-                    }
-                }
-                log_weights[cand] = lw;
-            }
-
-            const double max_lw = *std::max_element(log_weights.begin(), log_weights.end());
-            double sum_exp = 0.0;
-            for (double& lw : log_weights) {
-                lw = std::exp(lw - max_lw);
-                sum_exp += lw;
-            }
-            const double u_draw = unif(rng_) * sum_exp;
-            double cum = 0.0;
-            int chosen = n_cand - 1;
-            for (int cand = 0; cand < n_cand; ++cand) {
-                cum += log_weights[cand];
-                if (u_draw <= cum) {
-                    chosen = cand;
-                    break;
-                }
-            }
-
-            if (chosen < K_rem) {
-                pi_t.assign_node(i, chosen);
-            } else {
-                const int m = chosen - K_rem;
-                pi_t.assign_node(i, K_rem);
-                for (int l = 0; l < L; ++l) {
-                    grid_blocks_.slice_block(l, t).on_cluster_added(
-                        aux_out[m][l], aux_in[m][l], aux_self[m][l]);
-                }
-            }
-
-            const int final_g = pi_t.assignment(i);
-            for (int j = 0; j < N; ++j) {
-                if (i == j) {
-                    continue;
-                }
-                const int gj = pi_t.assignment(j);
-                for (int l = 0; l < L; ++l) {
-                    const auto& A_lt = grid_blocks_.slice_block(l, t);
-                    state_.H(i, j, l, t) += A_lt(final_g, gj);
-                    state_.H(j, i, l, t) += A_lt(gj, final_g);
-                }
+                exchange_move_temporal_normalizer(
+                    Y_, grid_blocks_, t, all_layers,
+                    pi_t, pi_prev, pi_next, psi_T_, state_, rng_);
             }
         }
     }
@@ -814,7 +469,6 @@ private:
                     }
                 }
 
-                // Build reduced contingency tables before remove_node(i) invalidates assignment(i)
                 std::unique_ptr<partitions::ReducedContingencyTable> h_prev;
                 std::unique_ptr<partitions::ReducedContingencyTable> h_next;
                 if (psi_T_ > 0.0) {
@@ -824,7 +478,6 @@ private:
                     }
                 }
 
-                // Subtract current Block-MLTR contribution at time t from state_.H
                 for (int u = 0; u < N; ++u) {
                     for (int v = 0; v < N; ++v) {
                         if (u != v) {
@@ -835,7 +488,6 @@ private:
                     }
                 }
 
-                // Capture current B1_t, B2_t rows before removal
                 const std::vector<double> B1_before = block_mltr_->B1_slices()[t_off];
                 const std::vector<double> B2_before = block_mltr_->B2_slices()[t_off];
 

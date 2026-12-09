@@ -274,6 +274,58 @@ PYBIND11_MODULE(_core, m) {
                  return result;
              });
 
+    py::class_<cdbn::inference::ParallelTemperingTrace>(m, "ParallelTemperingTrace")
+        .def_readonly("cold_trace", &cdbn::inference::ParallelTemperingTrace::cold_trace)
+        .def_property_readonly("betas", [](const cdbn::inference::ParallelTemperingTrace& tr) {
+            return py::array_t<double>(tr.betas.size(), tr.betas.data());
+        })
+        .def_readonly("swap_accepted", &cdbn::inference::ParallelTemperingTrace::swap_accepted)
+        .def_readonly("swap_attempted", &cdbn::inference::ParallelTemperingTrace::swap_attempted)
+        .def_property_readonly("swap_acceptance_rates", [](const cdbn::inference::ParallelTemperingTrace& tr) {
+            std::vector<double> rates(tr.swap_attempted.size(), 0.0);
+            for (std::size_t i = 0; i < tr.swap_attempted.size(); ++i) {
+                rates[i] = tr.swap_attempted[i] > 0
+                    ? static_cast<double>(tr.swap_accepted[i]) / static_cast<double>(tr.swap_attempted[i])
+                    : 0.0;
+            }
+            return py::array_t<double>(rates.size(), rates.data());
+        });
+
+    py::class_<cdbn::inference::StaticParallelTemperingSampler>(m, "StaticParallelTemperingSampler")
+        .def(py::init([](py::array_t<int64_t, py::array::c_style | py::array::forcecast> Y_arr,
+                         int n_chains, double beta_min,
+                         double gamma, double sigma_a,
+                         double m0, double sigma_mu0, double sigma_A,
+                         double a_r, double b_r, double initial_r,
+                         cdbn::inference::PartitionMoveConfig move_cfg, std::uint64_t seed) {
+                 if (Y_arr.ndim() != 2 || Y_arr.shape(0) != Y_arr.shape(1)) {
+                     throw std::invalid_argument("Y must be a 2D square matrix (N, N)");
+                 }
+                 const int N = static_cast<int>(Y_arr.shape(0));
+                 std::vector<int64_t> data(Y_arr.data(), Y_arr.data() + static_cast<std::size_t>(N) * N);
+                 cdbn::data::NetworkTensor tensor = cdbn::data::NetworkTensor::from_2d_static(N, std::move(data));
+                 return new cdbn::inference::StaticParallelTemperingSampler(
+                     tensor, n_chains, beta_min, gamma, sigma_a, m0, sigma_mu0, sigma_A,
+                     a_r, b_r, initial_r, move_cfg, seed);
+             }),
+             py::arg("Y"), py::arg("n_chains") = 6, py::arg("beta_min") = 0.03,
+             py::arg("gamma") = 0.5, py::arg("sigma_a") = 1.0,
+             py::arg("m0") = 0.0, py::arg("sigma_mu0") = 5.0, py::arg("sigma_A") = 2.0,
+             py::arg("a_r") = 1.0, py::arg("b_r") = 1.0, py::arg("initial_r") = 1.0,
+             py::arg("move_cfg") = cdbn::inference::PartitionMoveConfig{},
+             py::arg("seed") = 42)
+        .def_property_readonly("n_chains", &cdbn::inference::StaticParallelTemperingSampler::n_chains)
+        .def_property_readonly("betas", [](const cdbn::inference::StaticParallelTemperingSampler& s) {
+            const auto& b = s.betas();
+            return py::array_t<double>(b.size(), b.data());
+        })
+        .def("set_initial_partition", &cdbn::inference::StaticParallelTemperingSampler::set_initial_partition)
+        .def("set_chain_initial_partition", &cdbn::inference::StaticParallelTemperingSampler::set_chain_initial_partition,
+             py::arg("chain_idx"), py::arg("assignments"))
+        .def("run", &cdbn::inference::StaticParallelTemperingSampler::run,
+             py::arg("n_samples"), py::arg("burn_in") = 1000, py::arg("thin") = 1, py::arg("swap_every") = 5,
+             py::call_guard<py::gil_scoped_release>());
+
     // --- Chapter 4 & Section 5.3: Multilayer, Dynamic & 4D Grid DC-SBM ---
     py::enum_<cdbn::predictors::PartitionIndexingMode>(m, "PartitionIndexingMode")
         .value("Shared", cdbn::predictors::PartitionIndexingMode::Shared)
@@ -387,7 +439,6 @@ PYBIND11_MODULE(_core, m) {
              py::arg("n_samples"), py::arg("burn_in") = 1000, py::arg("thin") = 1,
              py::call_guard<py::gil_scoped_release>());
 
-    // Aliases for backwards compatibility with GridSBM* naming
     m.attr("GridSBMTrace") = m.attr("GridDCSBMTrace");
     m.attr("GridSBMSampler") = m.attr("GridDCSBMSampler");
 

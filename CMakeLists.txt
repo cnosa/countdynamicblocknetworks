@@ -4,9 +4,25 @@ project(cdbn LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Asegurar modo Release por defecto en generadores de configuración única (Ninja/Make)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
+endif()
+
 # Librería header-only principal
 add_library(cdbn INTERFACE)
 target_include_directories(cdbn INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(cdbn INTERFACE OpenMP::OpenMP_CXX)
+endif()
+
+if(MSVC)
+    target_compile_options(cdbn INTERFACE $<$<CONFIG:Release>:/O2 /arch:AVX2>)
+else()
+    target_compile_options(cdbn INTERFACE $<$<CONFIG:Release>:-O3 -march=native>)
+endif()
 
 # Pruebas y benchmarks en C++ puro
 enable_testing()
@@ -27,7 +43,7 @@ endif()
 
 add_test(NAME PolyaGammaTest COMMAND test_polya_gamma)
 
-# Módulo de extensión para Python (se activa automáticamente con pip / scikit-build-core)
+# Bindings de Python
 find_package(pybind11 CONFIG QUIET)
 if(pybind11_FOUND)
     pybind11_add_module(_core bindings/cdbn_bindings.cpp)

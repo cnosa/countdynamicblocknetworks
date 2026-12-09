@@ -89,7 +89,6 @@ def recover_multiplicative_parameters(
     from a posterior draw via Eq. (3.5) with global intercept mu0.
     """
     K = A.shape[0]
-    N = len(z)
     exp_out = np.exp(a_out)
     exp_in = np.exp(a_in)
 
@@ -204,32 +203,33 @@ def effective_sample_size(x: np.ndarray) -> float:
 
 
 # ==============================================================================
-# 2. SYNTHETIC NETWORK — HETEROGENEOUS AND ASYMMETRIC DC-SBM
+# 2. SYNTHETIC NETWORK — BALANCED-NOISE ASYMMETRIC DC-SBM
 # ==============================================================================
 rng = np.random.default_rng(123)
 
-# 1. Network dimensions
-group_sizes = [20, 20, 20]
+# 1. Network dimensions (mildly unbalanced groups)
+group_sizes = [21, 20, 19]
 K_true = len(group_sizes)
 N = sum(group_sizes)
 z_true = np.repeat(np.arange(K_true), group_sizes)
 
-# 2. Global intercept & zero-sum node degree effects
-mu0_true = 0.0
-a_out_true = rng.normal(0.0, 0.4, size=N)
-a_in_true = rng.normal(0.0, 0.4, size=N)
+# 2. Global intercept & moderate zero-sum node degree heterogeneity
+mu0_true = -0.10
+a_out_true = rng.normal(0.0, 0.50, size=N)
+a_in_true = rng.normal(0.0, 0.50, size=N)
 a_out_true -= a_out_true.mean()
 a_in_true -= a_in_true.mean()
 
-# 3. Asymmetric block log-intensity matrix
-A_true = np.array([
-    [ 1.2, -1.1, -0.8],
-    [-0.9,  1.2, -1.0],
-    [-1.2, -0.7,  1.2],
+# 3. Intermediate-contrast asymmetric block matrix (centered at exact zero sum)
+A_raw = np.array([
+    [ 0.85, -0.55, -0.30],
+    [-0.45,  0.85, -0.45],
+    [-0.35, -0.35,  0.75],
 ], dtype=float)
+A_true = A_raw - A_raw.mean()
 
-# 4. Negative Binomial dispersion
-r_true = 5.0
+# 4. Moderate overdispersion (less extreme variance than r*=1.8)
+r_true = 2.6
 
 # 5. Linear predictor (Eq. 3.1 / 3.3)
 H_true = (
@@ -247,18 +247,18 @@ np.fill_diagonal(Y, 0)
 
 off_diag = ~np.eye(N, dtype=bool)
 
-print("=" * 55)
-print("ASYMMETRIC NEGATIVE BINOMIAL DC-SBM")
-print("=" * 55)
+print("=" * 64)
+print("BALANCED-NOISE ASYMMETRIC NEGATIVE BINOMIAL DC-SBM")
+print("=" * 64)
 print(f"Number of nodes: {N}")
-print(f"True number of communities: {K_true}")
-print(f"Community sizes: {group_sizes}")
-print(f"Dispersion parameter: {r_true}")
+print(f"True number of communities: {K_true} (sizes: {group_sizes})")
+print(f"Dispersion parameter r*: {r_true}")
+print(f"True sum(A*): {A_true.sum():.2e}")
 print(f"Mean observed count: {Y[off_diag].mean():.3f}")
 print(f"Zero fraction: {np.mean(Y[off_diag] == 0):.3f}")
 print(f"SD outgoing effects: {a_out_true.std():.3f}")
 print(f"SD incoming effects: {a_in_true.std():.3f}")
-print("=" * 55)
+print("=" * 64)
 
 
 # ==============================================================================
@@ -271,11 +271,11 @@ move_cfg.do_split_merge = True
 
 sampler = _core.StaticDCSBMSampler(
     Y,
-    gamma=0.25,
+    gamma=0.35,
     sigma_a=1.0,
     m0=0.0,
     sigma_mu0=5.0,
-    sigma_A=1.5,
+    sigma_A=1.25,
     a_r=1.0,
     b_r=1.0,
     initial_r=1.0,
@@ -283,11 +283,11 @@ sampler = _core.StaticDCSBMSampler(
     seed=42,
 )
 sampler.set_initial_partition(np.zeros(N, dtype=np.int32))
-trace = sampler.run(n_samples=1500, burn_in=1500, thin=2)
+trace = sampler.run(n_samples=2000, burn_in=10000, thin=8)
 
 
 # ==============================================================================
-# 4. POSTERIOR METRICS & DIAGNOSTIC SUMMARY
+# 4. POSTERIOR METRICS & ZERO-SUM CONSTRAINT AUDIT
 # ==============================================================================
 P_sim = posterior_similarity_matrix(trace.partitions)
 z_vi, expected_vi_loss = min_vi_point_estimate(trace.partitions)
@@ -297,6 +297,14 @@ ari_to_truth = adjusted_rand_index(z_true, z_vi)
 K_vals, K_counts = np.unique(trace.K, return_counts=True)
 K_mode = int(K_vals[np.argmax(K_counts)])
 K_ci = np.percentile(trace.K, [2.5, 97.5])
+
+# Audit exact zero-sum identifiability constraints across all posterior draws
+A_sums = np.array([np.sum(A_s) for A_s in trace.A])
+a_out_sums = np.sum(trace.a_out, axis=1)
+a_in_sums = np.sum(trace.a_in, axis=1)
+max_abs_sum_A = float(np.max(np.abs(A_sums)))
+max_abs_sum_aout = float(np.max(np.abs(a_out_sums)))
+max_abs_sum_ain = float(np.max(np.abs(a_in_sums)))
 
 mu0_mean = float(trace.mu0.mean())
 mu0_ci = np.percentile(trace.mu0, [2.5, 97.5])
@@ -333,7 +341,8 @@ best_modal_s = min(
     modal_indices,
     key=lambda s: _core.variation_of_information(trace.partitions[s], z_vi),
 )
-total_A_modal = float(trace.mu0[best_modal_s]) + trace.A[best_modal_s]
+A_modal_only = trace.A[best_modal_s]
+total_A_modal = float(trace.mu0[best_modal_s]) + A_modal_only
 total_A_true = mu0_true + A_true
 
 A_hat_aligned, perm, matched_true = align_block_matrix(
@@ -351,14 +360,14 @@ mult_params = recover_multiplicative_parameters(
     float(trace.mu0[best_modal_s]),
     trace.a_out[best_modal_s],
     trace.a_in[best_modal_s],
-    trace.A[best_modal_s],
+    A_modal_only,
     float(trace.r[best_modal_s]),
 )
 H_modal = (
     float(trace.mu0[best_modal_s])
     + trace.a_out[best_modal_s][:, None]
     + trace.a_in[best_modal_s][None, :]
-    + trace.A[best_modal_s][np.ix_(trace.partitions[best_modal_s], trace.partitions[best_modal_s])]
+    + A_modal_only[np.ix_(trace.partitions[best_modal_s], trace.partitions[best_modal_s])]
 )
 mu_modal_add = float(trace.r[best_modal_s]) * np.exp(H_modal)
 max_reparam_err = float(np.max(np.abs(mu_modal_add[off_diag] - mult_params["mu_mult"][off_diag])))
@@ -368,25 +377,32 @@ diag_ppc = compute_waic_and_ppc(Y, trace, n_ppc_draws=300)
 corr_mu = np.corrcoef(np.log1p(mu_true[off_diag]), np.log1p(diag_ppc["mu_hat"][off_diag]))[0, 1]
 rmse_mu = np.sqrt(np.mean((mu_true[off_diag] - diag_ppc["mu_hat"][off_diag]) ** 2))
 
-print("=" * 74)
-print("COMPREHENSIVE POSTERIOR DIAGNOSTICS — ASYMMETRIC NEGATIVE BINOMIAL DC-SBM (3 GROUPS)")
-print("=" * 74)
+print("=" * 76)
+print("COMPREHENSIVE POSTERIOR DIAGNOSTICS — BALANCED-NOISE NB DC-SBM")
+print("=" * 76)
 print(f"Observed network (N={N}) | Mean count: {diag_ppc['obs_mean']:.2f} | "
       f"Dispersion index (Var/Mean): {diag_ppc['obs_disp_index']:.2f} | "
       f"Zero fraction: {diag_ppc['obs_zero_frac']:.1%}")
-print("-" * 74)
-print("1. COMMUNITY RECOVERY:")
+print("-" * 76)
+print("1. COMMUNITY RECOVERY & POSTERIOR UNCERTAINTY IN K:")
 print(f"   True K               : {K_true} (sizes: {group_sizes})")
 print(f"   Posterior K          : mean = {trace.K.mean():.3f}, mode = {K_mode} "
       f"(P(K={K_mode}|Y) = {np.mean(trace.K == K_mode):.1%}), 95% CI = [{K_ci[0]:.0f}, {K_ci[1]:.0f}]")
+dist_str = ", ".join([f"K={k}: {c / len(trace.K):.1%}" for k, c in zip(K_vals, K_counts)])
+print(f"   Posterior K PMF      : {dist_str}")
 print(f"   d_VI(Pi_VI, Pi*)     : {vi_to_truth:.4f} nats "
       f"(normalized d_VI/ln N = {vi_to_truth / np.log(N):.4f})")
 print(f"   Expected VI loss     : {expected_vi_loss:.4f} nats")
 print(f"   Adjusted Rand Index  : {ari_to_truth:.4f}")
 print(f"   RGSM acceptance rate : {trace.rgsm_acceptance_rate:.3f} "
       f"({trace.rgsm_accepted}/{trace.rgsm_attempted})")
-print("-" * 74)
-print("2. CONTINUOUS PARAMETER RECOVERY:")
+print("-" * 76)
+print("2. ZERO-SUM IDENTIFIABILITY VERIFICATION:")
+print(f"   max_s |sum_{'{g,k}'} A^(s)| : {max_abs_sum_A:.3e}  (modal draw sum = {A_modal_only.sum():.3e})")
+print(f"   max_s |sum_i a_out^(s)|  : {max_abs_sum_aout:.3e}")
+print(f"   max_s |sum_j a_in^(s)|   : {max_abs_sum_ain:.3e}")
+print("-" * 76)
+print("3. CONTINUOUS PARAMETER RECOVERY:")
 print(f"   Global intercept mu0 : true = {mu0_true:.3f} | mean = {mu0_mean:.3f} | "
       f"95% CI = [{mu0_ci[0]:.3f}, {mu0_ci[1]:.3f}] | ESS = {mu0_ess:.0f}")
 print(f"   Dispersion r         : true = {r_true:.3f} | mean = {r_mean:.3f} | "
@@ -399,8 +415,8 @@ print(f"   Dyadic block B_ij    : RMSE(mu0+A_{{xi_i,xi_j}}, B*) = {rmse_B_dyadic
 print(f"   Aligned (mu0+A)      : RMSE({n_matched}x{n_matched}) = {rmse_A_matched:.4f} (K_mode={K_mode})")
 print(f"   Expected rate mu_ij  : Corr(log(1+mu)) = {corr_mu:.4f} | RMSE = {rmse_mu:.4f}")
 print(f"   Eq. 3.5 check        : max|mu_add - mu_mult| = {max_reparam_err:.2e}")
-print("-" * 74)
-print("3. PREDICTIVE CRITERIA & GOODNESS OF FIT:")
+print("-" * 76)
+print("4. PREDICTIVE CRITERIA & GOODNESS OF FIT:")
 print(f"   WAIC                 : {diag_ppc['waic']:.2f} (lppd = {diag_ppc['lppd']:.2f}, "
       f"p_WAIC = {diag_ppc['p_waic']:.2f})")
 print(f"   PPC Zero fraction    : obs = {diag_ppc['obs_zero_frac']:.3f} vs. "
@@ -409,26 +425,27 @@ print(f"   PPC Zero fraction    : obs = {diag_ppc['obs_zero_frac']:.3f} vs. "
 print(f"   PPC Var / Mean       : obs = {diag_ppc['obs_disp_index']:.2f} vs. "
       f"rep = {diag_ppc['ppc_disp_index'].mean():.2f} "
       f"[{np.percentile(diag_ppc['ppc_disp_index'], 2.5):.2f}, {np.percentile(diag_ppc['ppc_disp_index'], 97.5):.2f}]")
-print("=" * 74)
+print("=" * 76)
 
 
 # ==============================================================================
-# 5. 8-PANEL DIAGNOSTIC VISUALIZATION
+# 5. 12-PANEL DIAGNOSTIC VISUALIZATION
 # ==============================================================================
-plt.rcParams.update({"font.size": 9.5, "axes.titlesize": 10.5, "axes.titleweight": "bold"})
-fig, axes = plt.subplots(2, 4, figsize=(20, 9.5), constrained_layout=True)
+plt.rcParams.update({"font.size": 9.0, "axes.titlesize": 10.0, "axes.titleweight": "bold"})
+fig, axes = plt.subplots(3, 4, figsize=(21, 13.5), constrained_layout=True)
 
 node_degree = Y.sum(axis=1) + Y.sum(axis=0)
 order_vi = np.lexsort((-node_degree, z_vi))
 z_vi_sorted = z_vi[order_vi]
 boundaries = np.where(np.diff(z_vi_sorted) != 0)[0] + 0.5
+iters = np.arange(len(trace.r))
 
 # --- Panel 1: MCMC trace of dispersion r ---
 ax = axes[0, 0]
-ax.plot(trace.r, color="#1f77b4", lw=0.8, alpha=0.85, label="Chain $r^{(s)}$")
+ax.plot(iters, trace.r, color="#1f77b4", lw=0.8, alpha=0.85, label="Chain $r^{(s)}$")
 ax.axhline(r_true, color="#d62728", ls="--", lw=1.6, label=f"True ($r^*={r_true}$)")
 ax.axhline(r_mean, color="#2ca02c", ls="-", lw=1.4, label=f"Post. mean ({r_mean:.2f})")
-ax.fill_between(np.arange(len(trace.r)), r_ci[0], r_ci[1], color="#2ca02c", alpha=0.15)
+ax.fill_between(iters, r_ci[0], r_ci[1], color="#2ca02c", alpha=0.15)
 ax.set_title("1. MCMC Trace of Dispersion $r$")
 ax.set_xlabel("Post-burn-in iteration")
 ax.set_ylabel("$r$")
@@ -441,7 +458,7 @@ bars = ax.bar(K_vals, probs_K, color="#3b7ea1", edgecolor="black", width=0.55)
 ax.axvline(K_true, color="#d62728", ls="--", lw=1.6, label=f"$K^* = {K_true}$")
 for bar, p in zip(bars, probs_K):
     ax.text(bar.get_x() + bar.get_width() / 2, p + 0.02, f"{p:.1%}", ha="center", fontsize=8.5)
-ax.set_ylim(0, 1.12)
+ax.set_ylim(0, min(1.15, probs_K.max() + 0.16))
 ax.set_xticks(np.arange(max(1, K_vals.min() - 1), K_vals.max() + 2))
 ax.set_title("2. Posterior Number of Groups $K$")
 ax.set_xlabel("Number of clusters $K$")
@@ -480,7 +497,7 @@ for r_i in range(A_hat_aligned.shape[0]):
     for c_i in range(A_hat_aligned.shape[1]):
         if r_i < n_matched and c_i < n_matched:
             true_val = total_A_true[matched_true[r_i], matched_true[c_i]]
-            true_str = f"\n({true_val:.1f})"
+            true_str = f"\n({true_val:.2f})"
         else:
             true_str = "\n(extra)"
         ax.text(
@@ -563,8 +580,82 @@ ax.set_xlabel("$\\mathrm{Var}(Y^{\\mathrm{rep}}) / \\mathrm{E}(Y^{\\mathrm{rep}}
 ax.set_ylabel("Frequency")
 ax.legend(loc="upper right", fontsize=8.5)
 
+# --- Panel 9: Joint MCMC trace of K^(s) and global intercept mu0^(s) ---
+ax = axes[2, 0]
+l1 = ax.step(iters, trace.K, where="post", color="#1f77b4", lw=1.0, alpha=0.85, label="$K^{(s)}$")
+ax.axhline(K_true, color="#1f77b4", ls=":", lw=1.2)
+ax.set_ylabel("Number of clusters $K^{(s)}$", color="#1f77b4")
+ax.set_yticks(np.arange(max(1, K_vals.min()), K_vals.max() + 1))
+ax.set_xlabel("Post-burn-in iteration")
+
+ax_twin = ax.twinx()
+l2 = ax_twin.plot(iters, trace.mu0, color="#d95f02", lw=0.8, alpha=0.75, label="$\\mu_0^{(s)}$")
+ax_twin.axhline(mu0_true, color="#d95f02", ls="--", lw=1.2)
+ax_twin.set_ylabel("Global intercept $\\mu_0^{(s)}$", color="#d95f02")
+lines = l1 + l2
+ax.legend(lines, [l.get_label() for l in lines], loc="upper right", fontsize=8)
+ax.set_title("9. MCMC Trace of $K^{(s)}$ & Intercept $\\mu_0^{(s)}$")
+
+# --- Panel 10: Zero-sum identifiability constraint traces ---
+ax = axes[2, 1]
+ax.plot(iters, A_sums, color="#1b9e77", lw=0.9, label="$\\sum_{g,k} A^{(s)}_{g,k}$")
+ax.plot(iters, a_out_sums, color="#7570b3", lw=0.9, ls="--", label="$\\sum_i a_i^{\\mathrm{out},(s)}$")
+ax.plot(iters, a_in_sums, color="#e7298a", lw=0.9, ls=":", label="$\\sum_j a_j^{\\mathrm{in},(s)}$")
+ax.axhline(0.0, color="black", lw=1.0, alpha=0.6)
+ax.set_title(f"10. Zero-Sum Constraints (max $|\\sum A|={max_abs_sum_A:.1e}$)")
+ax.set_xlabel("Post-burn-in iteration")
+ax.set_ylabel("Constraint residual")
+ax.legend(loc="upper right", fontsize=8)
+
+# --- Panel 11: Negative Binomial log-likelihood trace ---
+if hasattr(trace, "log_likelihood"):
+    ll_trace = np.asarray(trace.log_likelihood)
+elif hasattr(trace, "log_lik"):
+    ll_trace = np.asarray(trace.log_lik)
+else:
+    y_vec = Y[off_diag].astype(np.float64)
+    ll_trace = np.empty(len(trace.r), dtype=np.float64)
+    for s in range(len(trace.r)):
+        z_s = trace.partitions[s]
+        r_s = float(trace.r[s])
+        H_s = (
+            float(trace.mu0[s])
+            + trace.a_out[s][:, None]
+            + trace.a_in[s][None, :]
+            + trace.A[s][np.ix_(z_s, z_s)]
+        )
+        h_v = H_s[off_diag]
+        ll_trace[s] = np.sum(
+            gammaln(y_vec + r_s) - gammaln(r_s) - gammaln(y_vec + 1.0)
+            + y_vec * h_v - (y_vec + r_s) * np.logaddexp(0.0, h_v)
+        )
+
+ax = axes[2, 2]
+ax.plot(iters, ll_trace, color="#2b5c8f", lw=0.8, alpha=0.85)
+ax.axhline(np.mean(ll_trace), color="#d62728", ls="--", lw=1.4,
+           label=f"Mean ({np.mean(ll_trace):.1f})")
+ax.set_title("11. MCMC Trace of Log-Likelihood")
+ax.set_xlabel("Post-burn-in iteration")
+ax.set_ylabel("$\\log p(Y \\mid \\Theta^{(s)})$")
+ax.legend(loc="lower right", fontsize=8)
+
+# --- Panel 12: Posterior Predictive Check (Zero fraction / Sparsity) ---
+ax = axes[2, 3]
+ax.hist(diag_ppc["ppc_zero_frac"], bins=20, color="#17becf", alpha=0.75, edgecolor="black")
+ax.axvline(
+    diag_ppc["obs_zero_frac"],
+    color="#d62728",
+    ls="--",
+    lw=2.0,
+    label=f"Observed ({diag_ppc['obs_zero_frac']:.3f})",
+)
+ax.set_title("12. PPC: Network Zero Fraction")
+ax.set_xlabel("$\\mathrm{Mean}(Y^{\\mathrm{rep}}_{i,j} = 0)$")
+ax.set_ylabel("Frequency")
+ax.legend(loc="upper right", fontsize=8.5)
+
 fig.suptitle(
-    f"Negative Binomial Bayesian DC-SBM — N={N}, K*={K_true}, "
+    f"Balanced-Noise Negative Binomial Bayesian DC-SBM — N={N}, K*={K_true}, "
     f"d_VI={vi_to_truth:.3f} nats, WAIC={diag_ppc['waic']:.1f}",
     fontsize=12.5,
     fontweight="bold",

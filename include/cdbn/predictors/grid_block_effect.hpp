@@ -26,7 +26,8 @@ enum class PartitionIndexingMode {
 
 /**
  * @brief Collection of slice-specific block intensity matrices A^{(l,t)} in R^{K_{m(l,t)} x K_{m(l,t)}}
- * paired with a grid of Gnedin partitions indexed according to PartitionIndexingMode.
+ * subject to sum_{g,k} A^{(l,t)}_{g,k} = 0, paired with a grid of Gnedin partitions indexed
+ * according to PartitionIndexingMode.
  */
 class GridBlockEffect {
 public:
@@ -43,8 +44,9 @@ public:
           T_(n_time),
           t_start_(t_start),
           mode_(mode),
-          mu_A_(mu_A),
+          mu_A_(0.0),
           sigma_A_(sigma_A) {
+        (void)mu_A;  // Zero-sum identifiability enforces E[A^{(l,t)}] = 0
         if (N_ < 2 || L_ < 1 || T_ < 1 || t_start_ < 0 || t_start_ >= T_) {
             throw std::invalid_argument("Invalid dimensions in GridBlockEffect");
         }
@@ -57,7 +59,7 @@ public:
         const int n_slices = L_ * T_;
         slice_blocks_.reserve(n_slices);
         for (int s = 0; s < n_slices; ++s) {
-            slice_blocks_.emplace_back(1, mu_A_, sigma_A_);
+            slice_blocks_.emplace_back(1, 0.0, sigma_A_);
         }
     }
 
@@ -146,7 +148,7 @@ public:
             for (int t = 0; t < T_; ++t) {
                 const int K_lt = partition_at(l, t).K();
                 if (slice_block(l, t).K() != K_lt) {
-                    slice_block(l, t) = BlockEffect(K_lt, mu_A_, sigma_A_);
+                    slice_block(l, t) = BlockEffect(K_lt, 0.0, sigma_A_);
                 }
             }
         }
@@ -163,6 +165,9 @@ public:
             for (int t = t_start_; t < T_; ++t) {
                 const auto& pi = partition_at(l, t);
                 const auto& A_lt = slice_block(l, t);
+                if (A_lt.K() <= 1) {
+                    continue;
+                }
                 for (int i = 0; i < N_; ++i) {
                     const int g = pi.assignment(i);
                     for (int j = 0; j < N_; ++j) {
@@ -177,8 +182,9 @@ public:
     }
 
     /**
-     * @brief Conjugate Gaussian update for all slice block matrices A^{(l,t)} (Eq. 3.10)
-     * across (l, t) with t >= t_start, updating state.H incrementally.
+     * @brief Constrained Gaussian Gibbs update for all slice block matrices A^{(l,t)}
+     * subject to sum_{g,k} A^{(l,t)}_{g,k} = 0 across (l, t) with t >= t_start,
+     * updating state.H incrementally.
      */
     template <typename RNG>
     void update_all_blocks(const data::NetworkTensor& Y,
@@ -193,8 +199,24 @@ public:
                 const int K_curr = pi.K();
                 const double inv_var_A = A_lt.inv_sigma_A_sq();
 
-                std::vector<double> sum_w(static_cast<std::size_t>(K_curr) * K_curr, 0.0);
-                std::vector<double> sum_r(static_cast<std::size_t>(K_curr) * K_curr, 0.0);
+                if (K_curr <= 1) {
+                    const double old_a = A_lt(0, 0);
+                    A_lt(0, 0) = 0.0;
+                    if (old_a != 0.0) {
+                        for (int i = 0; i < N_; ++i) {
+                            for (int j = 0; j < N_; ++j) {
+                                if (i != j) {
+                                    state.H(i, j, l, t) -= old_a;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                const std::size_t K_sq = static_cast<std::size_t>(K_curr) * K_curr;
+                std::vector<double> sum_w(K_sq, 0.0);
+                std::vector<double> sum_r(K_sq, 0.0);
 
                 for (int i = 0; i < N_; ++i) {
                     const int g = pi.assignment(i);
@@ -213,13 +235,31 @@ public:
                     }
                 }
 
-                std::vector<double> delta_A(static_cast<std::size_t>(K_curr) * K_curr, 0.0);
+                std::vector<double> inv_tau(K_sq, 0.0);
+                std::vector<double> tilde_A(K_sq, 0.0);
+                double sum_inv_tau = 0.0;
+                double sum_tilde_A = 0.0;
+
+                for (std::size_t gk = 0; gk < K_sq; ++gk) {
+                    const double post_var = 1.0 / (inv_var_A + sum_w[gk]);
+                    const double post_mean = post_var * sum_r[gk];
+                    const double draw = post_mean + std::sqrt(post_var) * std_norm(rng);
+                    inv_tau[gk] = post_var;
+                    tilde_A[gk] = draw;
+                    sum_inv_tau += post_var;
+                    sum_tilde_A += draw;
+                }
+
+                // Exact precision-weighted projection onto 1_{K^2}^T vec(A^{(l,t)}) = 0
+                const double lagrange_mult = sum_tilde_A / sum_inv_tau;
+                std::vector<double> delta_A(K_sq, 0.0);
+                for (std::size_t gk = 0; gk < K_sq; ++gk) {
+                    const double new_a = tilde_A[gk] - lagrange_mult * inv_tau[gk];
+                }
                 for (int g = 0; g < K_curr; ++g) {
                     for (int k = 0; k < K_curr; ++k) {
                         const std::size_t gk = static_cast<std::size_t>(g) * K_curr + k;
-                        const double post_var = 1.0 / (inv_var_A + sum_w[gk]);
-                        const double post_mean = post_var * (mu_A_ * inv_var_A + sum_r[gk]);
-                        const double new_a = post_mean + std::sqrt(post_var) * std_norm(rng);
+                        const double new_a = tilde_A[gk] - lagrange_mult * inv_tau[gk];
                         delta_A[gk] = new_a - A_lt(g, k);
                         A_lt(g, k) = new_a;
                     }

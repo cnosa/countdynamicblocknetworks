@@ -19,8 +19,8 @@ namespace cdbn::inference {
  * log-ratio likelihood y_{i,j,l,t} ~ NB(r * exp(h_{i,j,l,t}), r)
  * (Sections 2.3.2, 3.2, 4.3, and 5.4; Eqs. 3.7-3.9, 3.13-3.14).
  *
- * Supports static (L=1, T=1, t_start=0), multilayer (T=1, t_start=0),
- * dynamic (L=1, t_start=0), and lag-1 autoregressive (t_start=1) models.
+ * Supports inverse temperature beta in (0, 1] for Parallel Tempering (default beta = 1.0),
+ * leaving all standard samplers (beta = 1.0) completely unchanged.
  */
 class AugmentationState {
 public:
@@ -38,6 +38,7 @@ public:
           a_r_(a_r),
           b_r_(b_r),
           r_(initial_r),
+          beta_(1.0),
           H_(static_cast<std::size_t>(n_nodes) * n_nodes * n_layers * n_time, 0.0),
           omega_(static_cast<std::size_t>(n_nodes) * n_nodes * n_layers * n_time, 0.0),
           crt_L_(static_cast<std::size_t>(n_nodes) * n_nodes * n_layers * n_time, 0) {
@@ -64,6 +65,14 @@ public:
             throw std::invalid_argument("Dispersion parameter r must be positive and finite");
         }
         r_ = r_val;
+    }
+
+    double beta() const noexcept { return beta_; }
+    void set_beta(double beta_val) {
+        if (beta_val <= 0.0 || beta_val > 1.0 || !std::isfinite(beta_val)) {
+            throw std::invalid_argument("Inverse temperature beta must be in (0, 1]");
+        }
+        beta_ = beta_val;
     }
 
     double a_r() const noexcept { return a_r_; }
@@ -98,10 +107,10 @@ public:
     }
 
     /**
-     * @brief Latent centered count z_{i,j,l,t} = 0.5 * (y_{i,j,l,t} - r) (Eq. 3.8).
+     * @brief Tempered latent centered count z_{i,j,l,t} = 0.5 * beta * (y_{i,j,l,t} - r).
      */
     double z(int i, int j, int l, int t, const data::NetworkTensor& Y) const noexcept {
-        return 0.5 * (static_cast<double>(Y(i, j, l, t)) - r_);
+        return 0.5 * beta_ * (static_cast<double>(Y(i, j, l, t)) - r_);
     }
 
     const std::vector<double>& raw_H() const noexcept { return H_; }
@@ -118,8 +127,8 @@ public:
     }
 
     /**
-     * @brief Step 1 of Gibbs sampler: draws omega_{i,j,l,t} ~ PG(y_{i,j,l,t} + r, h_{i,j,l,t})
-     * independently across all active off-diagonal entries (Eq. 3.9).
+     * @brief Step 1 of Gibbs sampler: draws omega_{i,j,l,t} ~ PG(beta * (y_{i,j,l,t} + r), h_{i,j,l,t})
+     * independently across all active off-diagonal entries.
      */
     template <typename RNG>
     void sample_polya_gamma(const data::NetworkTensor& Y, RNG& rng) {
@@ -132,7 +141,7 @@ public:
                 for (int l = 0; l < L_; ++l) {
                     for (int t = t_start_; t < T_; ++t) {
                         const std::size_t idx = index(i, j, l, t);
-                        const double b = static_cast<double>(Y(i, j, l, t)) + r_;
+                        const double b = beta_ * (static_cast<double>(Y(i, j, l, t)) + r_);
                         omega_[idx] = distributions::sample_pg(b, H_[idx], rng);
                     }
                 }
@@ -141,9 +150,9 @@ public:
     }
 
     /**
-     * @brief Step 4 of Gibbs sampler: draws l_{i,j,l,t} ~ CRT(y_{i,j,l,t}, r) (Eq. 3.13)
-     * and updates r ~ Gamma(a_r + sum l_{i,j,l,t}, b_r + sum log(1 + exp(h_{i,j,l,t})))
-     * in shape-rate parameterization (Eq. 3.14).
+     * @brief Step 4 of Gibbs sampler: draws l_{i,j,l,t} ~ CRT(y_{i,j,l,t}, r)
+     * and updates r ~ Gamma(a_r + beta * sum l_{i,j,l,t}, b_r + beta * sum log(1 + exp(h_{i,j,l,t})))
+     * corresponding to the tempered likelihood [p(Y | H, r)]^beta.
      */
     template <typename RNG>
     void sample_crt_and_dispersion(const data::NetworkTensor& Y, RNG& rng) {
@@ -169,16 +178,15 @@ public:
             }
         }
 
-        const double post_shape = a_r_ + static_cast<double>(total_tables);
-        const double post_rate = b_r_ + total_log1pexp;
-        // std::gamma_distribution takes (shape, scale = 1 / rate)
+        const double post_shape = a_r_ + beta_ * static_cast<double>(total_tables);
+        const double post_rate = b_r_ + beta_ * total_log1pexp;
         std::gamma_distribution<double> gamma_post(post_shape, 1.0 / post_rate);
         r_ = std::max(1e-8, gamma_post(rng));
     }
 
     /**
-     * @brief Exact Negative Binomial log-likelihood summed over active off-diagonal entries
-     * (Eq. 3.7). Used for posterior predictive diagnostics, WAIC, and convergence checks.
+     * @brief Exact untempered Negative Binomial log-likelihood summed over active off-diagonal entries
+     * (Eq. 3.7). Used for Parallel Tempering swap ratios, WAIC, and diagnostics.
      */
     double log_likelihood(const data::NetworkTensor& Y) const {
         validate_tensor_dims(Y);
@@ -204,9 +212,7 @@ public:
     }
 
     /**
-     * @brief Quadratic Polya-Gamma augmented log-likelihood term
-     * sum_{i != j, l, t >= t_start} (z_{i,j,l,t} * h_{i,j,l,t} - 0.5 * omega_{i,j,l,t} * h_{i,j,l,t}^2)
-     * (Eq. 3.8).
+     * @brief Tempered quadratic Polya-Gamma augmented log-likelihood term.
      */
     double augmented_quadratic_potential(const data::NetworkTensor& Y) const {
         validate_tensor_dims(Y);
@@ -219,7 +225,7 @@ public:
                 for (int l = 0; l < L_; ++l) {
                     for (int t = t_start_; t < T_; ++t) {
                         const std::size_t idx = index(i, j, l, t);
-                        const double z_val = 0.5 * (static_cast<double>(Y(i, j, l, t)) - r_);
+                        const double z_val = 0.5 * beta_ * (static_cast<double>(Y(i, j, l, t)) - r_);
                         const double h_val = H_[idx];
                         pot += z_val * h_val - 0.5 * omega_[idx] * h_val * h_val;
                     }
@@ -243,6 +249,7 @@ private:
     double a_r_;
     double b_r_;
     double r_;
+    double beta_;
     std::vector<double> H_;
     std::vector<double> omega_;
     std::vector<int64_t> crt_L_;

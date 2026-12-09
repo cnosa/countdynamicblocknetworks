@@ -20,10 +20,47 @@
 
 namespace cdbn::inference {
 
+namespace detail {
+
+inline double singular_zero_sum_log_prior(int K_mat,
+                                          const std::vector<double>& mat,
+                                          double log_2pi_var_A,
+                                          double inv_var_A) noexcept {
+    if (K_mat <= 1) {
+        return 0.0;
+    }
+    const int dof = K_mat * K_mat - 1;
+    double quad = 0.0;
+    for (double v : mat) {
+        quad += v * v;
+    }
+    return -0.5 * static_cast<double>(dof) * log_2pi_var_A - 0.5 * quad * inv_var_A;
+}
+
+inline void center_flat_matrix(std::vector<double>& mat) noexcept {
+    if (mat.size() <= 1) {
+        if (!mat.empty()) {
+            mat[0] = 0.0;
+        }
+        return;
+    }
+    double sum = 0.0;
+    for (double v : mat) {
+        sum += v;
+    }
+    const double mean = sum / static_cast<double>(mat.size());
+    for (double& v : mat) {
+        v -= mean;
+    }
+}
+
+}  // namespace detail
+
 /**
  * @brief General hybrid partition updater for any grid partition p_idx in {0, ..., P-1}
  * sharing one or more (l, t) slices, supporting both Neal's Algorithm 8 and Jain-Neal RGSM
- * tilted by arbitrary CPP Variation of Information penalties (Sections 4.1-4.3 & 5.3).
+ * tilted by arbitrary CPP Variation of Information penalties (Sections 4.1-4.3 & 5.3),
+ * strictly preserving the zero-sum constraint sum_{g,k} A^{(l,t)}_{g,k} = 0.
  */
 template <typename RNG>
 inline bool update_grid_partition(
@@ -44,9 +81,9 @@ inline bool update_grid_partition(
     const int N = pi.N();
     const int n_slices = static_cast<int>(governed_slices.size());
     const int m_aux = move_cfg.m_aux;
-    const double mu_A = grid_blocks.mu_A();
     const double sigma_A = grid_blocks.sigma_A();
     const double inv_var_A = 1.0 / (sigma_A * sigma_A);
+    const double log_2pi_var_A = math::LOG_TWO_PI + 2.0 * std::log(sigma_A);
 
     for (const auto& sl : governed_slices) {
         if (grid_blocks.slice_block(sl.first, sl.second).K() != pi.K()) {
@@ -54,7 +91,7 @@ inline bool update_grid_partition(
         }
     }
 
-    std::normal_distribution<double> prior_A(mu_A, sigma_A);
+    std::normal_distribution<double> prior_A(0.0, sigma_A);
     std::normal_distribution<double> std_norm(0.0, 1.0);
     std::uniform_real_distribution<double> unif(0.0, 1.0);
 
@@ -73,34 +110,37 @@ inline bool update_grid_partition(
             cont_tables.emplace_back(pi, *nbr, i);
         }
 
-        // Cache block rows/columns for node i across all governed slices
-        std::vector<std::vector<double>> old_out(n_slices, std::vector<double>(K_before));
-        std::vector<std::vector<double>> old_in(n_slices, std::vector<double>(K_before));
-        std::vector<double> old_self(n_slices);
-        for (int s = 0; s < n_slices; ++s) {
-            const auto& A_s = grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second);
-            for (int g = 0; g < K_before; ++g) {
-                old_out[s][g] = A_s(g_old, g);
-                old_in[s][g] = A_s(g, g_old);
+        // Subtract current slice block contributions from state.H across all off-diagonal pairs
+        for (int u = 0; u < N; ++u) {
+            const int gu = pi.assignment(u);
+            for (int v = 0; v < N; ++v) {
+                if (u == v) {
+                    continue;
+                }
+                const int gv = pi.assignment(v);
+                for (int s = 0; s < n_slices; ++s) {
+                    const int l = governed_slices[s].first;
+                    const int t = governed_slices[s].second;
+                    const double a_uv = grid_blocks.slice_block(l, t)(gu, gv);
+                    if (a_uv != 0.0) {
+                        state.H(u, v, l, t) -= a_uv;
+                    }
+                }
             }
-            old_self[s] = A_s(g_old, g_old);
         }
 
-        // Residual predictor h^{(-A)} on all dyads touching node i across governed slices
-        std::vector<double> h_rem_out(static_cast<std::size_t>(N) * n_slices, 0.0);
-        std::vector<double> h_rem_in(static_cast<std::size_t>(N) * n_slices, 0.0);
-        for (int j = 0; j < N; ++j) {
-            if (i == j) {
-                continue;
-            }
-            const int g_j = pi.assignment(j);
+        // Cache block rows/columns for node i across all governed slices
+        std::vector<std::vector<double>> old_out(n_slices, std::vector<double>(K_before, 0.0));
+        std::vector<std::vector<double>> old_in(n_slices, std::vector<double>(K_before, 0.0));
+        std::vector<double> old_self(n_slices, 0.0);
+        if (was_singleton) {
             for (int s = 0; s < n_slices; ++s) {
-                const int l = governed_slices[s].first;
-                const int t = governed_slices[s].second;
-                const auto& A_s = grid_blocks.slice_block(l, t);
-                const std::size_t slot = static_cast<std::size_t>(j) * n_slices + s;
-                h_rem_out[slot] = state.H(i, j, l, t) - A_s(g_old, g_j);
-                h_rem_in[slot] = state.H(j, i, l, t) - A_s(g_j, g_old);
+                const auto& A_s = grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second);
+                for (int g = 0; g < K_before; ++g) {
+                    old_out[s][g] = A_s(g_old, g);
+                    old_in[s][g] = A_s(g, g_old);
+                }
+                old_self[s] = A_s(g_old, g_old);
             }
         }
 
@@ -108,29 +148,27 @@ inline bool update_grid_partition(
         for (int s = 0; s < n_slices; ++s) {
             grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second)
                 .on_cluster_removed(rem);
-            if (rem.cluster_removed && rem.swapped_from != g_old) {
-                old_out[s][g_old] = old_out[s][rem.swapped_from];
-                old_in[s][g_old] = old_in[s][rem.swapped_from];
-            }
         }
 
         const int K_rem = pi.K();
         const int n_candidates = K_rem + m_aux;
 
-        // Auxiliary empty clusters for each governed slice
-        // Indexed [m][s][g]
+        // Auxiliary empty clusters for each governed slice: [m][s][g]
         std::vector<std::vector<std::vector<double>>> aux_out(
-            m_aux, std::vector<std::vector<double>>(n_slices, std::vector<double>(K_rem)));
+            m_aux, std::vector<std::vector<double>>(n_slices, std::vector<double>(K_rem, 0.0)));
         std::vector<std::vector<std::vector<double>>> aux_in(
-            m_aux, std::vector<std::vector<double>>(n_slices, std::vector<double>(K_rem)));
-        std::vector<std::vector<double>> aux_self(m_aux, std::vector<double>(n_slices));
+            m_aux, std::vector<std::vector<double>>(n_slices, std::vector<double>(K_rem, 0.0)));
+        std::vector<std::vector<double>> aux_self(m_aux, std::vector<double>(n_slices, 0.0));
 
         for (int m = 0; m < m_aux; ++m) {
             for (int s = 0; s < n_slices; ++s) {
                 if (m == 0 && was_singleton) {
-                    for (int g = 0; g < K_rem; ++g) {
-                        aux_out[0][s][g] = old_out[s][g];
-                        aux_in[0][s][g] = old_in[s][g];
+                    for (int r_new = 0; r_new < K_rem; ++r_new) {
+                        const int r_old = (rem.cluster_removed && r_new == rem.old_cluster)
+                            ? rem.swapped_from
+                            : r_new;
+                        aux_out[0][s][r_new] = old_out[s][r_old];
+                        aux_in[0][s][r_new] = old_in[s][r_old];
                     }
                     aux_self[0][s] = old_self[s];
                 } else {
@@ -146,32 +184,70 @@ inline bool update_grid_partition(
         std::vector<double> log_weights = pi.neal8_log_prior_weights(m_aux);
         for (int cand = 0; cand < n_candidates; ++cand) {
             double log_lik = 0.0;
-            for (int j = 0; j < N; ++j) {
-                if (i == j) {
-                    continue;
+            if (cand < K_rem) {
+                for (int j = 0; j < N; ++j) {
+                    if (i == j) {
+                        continue;
+                    }
+                    const int g_j = pi.assignment(j);
+                    for (int s = 0; s < n_slices; ++s) {
+                        const int l = governed_slices[s].first;
+                        const int t = governed_slices[s].second;
+                        const auto& A_s = grid_blocks.slice_block(l, t);
+
+                        const double h_ij = state.H(i, j, l, t) + A_s(cand, g_j);
+                        const double h_ji = state.H(j, i, l, t) + A_s(g_j, cand);
+
+                        const double w_ij = state.omega(i, j, l, t);
+                        const double z_ij = state.z(i, j, l, t, Y);
+                        const double w_ji = state.omega(j, i, l, t);
+                        const double z_ji = state.z(j, i, l, t, Y);
+
+                        log_lik += (z_ij * h_ij - 0.5 * w_ij * h_ij * h_ij)
+                                   + (z_ji * h_ji - 0.5 * w_ji * h_ji * h_ji);
+                    }
                 }
-                const int g_j = pi.assignment(j);
+            } else {
+                const int m_idx = cand - K_rem;
+                const int K_cand = K_rem + 1;
+                std::vector<double> shift_s(n_slices, 0.0);
                 for (int s = 0; s < n_slices; ++s) {
-                    const int l = governed_slices[s].first;
-                    const int t = governed_slices[s].second;
-                    const auto& A_s = grid_blocks.slice_block(l, t);
+                    double sum_cand = aux_self[m_idx][s];
+                    for (int g = 0; g < K_rem; ++g) {
+                        sum_cand += aux_out[m_idx][s][g] + aux_in[m_idx][s][g];
+                    }
+                    shift_s[s] = sum_cand / static_cast<double>(K_cand * K_cand);
+                }
 
-                    const double a_cand_j =
-                        (cand < K_rem) ? A_s(cand, g_j) : aux_out[cand - K_rem][s][g_j];
-                    const double a_j_cand =
-                        (cand < K_rem) ? A_s(g_j, cand) : aux_in[cand - K_rem][s][g_j];
+                for (int u = 0; u < N; ++u) {
+                    const int gu = (u == i) ? K_rem : pi.assignment(u);
+                    for (int v = 0; v < N; ++v) {
+                        if (u == v) {
+                            continue;
+                        }
+                        const int gv = (v == i) ? K_rem : pi.assignment(v);
+                        for (int s = 0; s < n_slices; ++s) {
+                            const int l = governed_slices[s].first;
+                            const int t = governed_slices[s].second;
+                            const auto& A_s = grid_blocks.slice_block(l, t);
 
-                    const std::size_t slot = static_cast<std::size_t>(j) * n_slices + s;
-                    const double h_ij = h_rem_out[slot] + a_cand_j;
-                    const double h_ji = h_rem_in[slot] + a_j_cand;
+                            double a_uv = 0.0;
+                            if (gu < K_rem && gv < K_rem) {
+                                a_uv = A_s(gu, gv) - shift_s[s];
+                            } else if (gu == K_rem && gv < K_rem) {
+                                a_uv = aux_out[m_idx][s][gv] - shift_s[s];
+                            } else if (gu < K_rem && gv == K_rem) {
+                                a_uv = aux_in[m_idx][s][gu] - shift_s[s];
+                            } else {
+                                a_uv = aux_self[m_idx][s] - shift_s[s];
+                            }
 
-                    const double w_ij = state.omega(i, j, l, t);
-                    const double z_ij = state.z(i, j, l, t, Y);
-                    const double w_ji = state.omega(j, i, l, t);
-                    const double z_ji = state.z(j, i, l, t, Y);
-
-                    log_lik += (z_ij * h_ij - 0.5 * w_ij * h_ij * h_ij)
-                               + (z_ji * h_ji - 0.5 * w_ji * h_ji * h_ji);
+                            const double h_uv = state.H(u, v, l, t) + a_uv;
+                            const double w_uv = state.omega(u, v, l, t);
+                            const double z_uv = state.z(u, v, l, t, Y);
+                            log_lik += z_uv * h_uv - 0.5 * w_uv * h_uv * h_uv;
+                        }
+                    }
                 }
             }
 
@@ -189,7 +265,6 @@ inline bool update_grid_partition(
         }
 
         const int chosen = math::categorical_sample_from_log_weights(log_weights, rng);
-        int final_cluster = chosen;
         if (chosen < K_rem) {
             pi.assign_node(i, chosen);
         } else {
@@ -199,22 +274,24 @@ inline bool update_grid_partition(
                 grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second)
                     .on_cluster_added(aux_out[m_idx][s], aux_in[m_idx][s], aux_self[m_idx][s]);
             }
-            final_cluster = K_rem;
         }
 
-        // Write updated predictor H across all governed slices
-        for (int j = 0; j < N; ++j) {
-            if (i == j) {
-                continue;
-            }
-            const int g_j = pi.assignment(j);
-            for (int s = 0; s < n_slices; ++s) {
-                const int l = governed_slices[s].first;
-                const int t = governed_slices[s].second;
-                const auto& A_s = grid_blocks.slice_block(l, t);
-                const std::size_t slot = static_cast<std::size_t>(j) * n_slices + s;
-                state.H(i, j, l, t) = h_rem_out[slot] + A_s(final_cluster, g_j);
-                state.H(j, i, l, t) = h_rem_in[slot] + A_s(g_j, final_cluster);
+        // Restore centered slice block contributions across all off-diagonal pairs
+        for (int u = 0; u < N; ++u) {
+            const int gu = pi.assignment(u);
+            for (int v = 0; v < N; ++v) {
+                if (u == v) {
+                    continue;
+                }
+                const int gv = pi.assignment(v);
+                for (int s = 0; s < n_slices; ++s) {
+                    const int l = governed_slices[s].first;
+                    const int t = governed_slices[s].second;
+                    const double a_uv = grid_blocks.slice_block(l, t)(gu, gv);
+                    if (a_uv != 0.0) {
+                        state.H(u, v, l, t) += a_uv;
+                    }
+                }
             }
         }
     }
@@ -263,10 +340,11 @@ inline bool update_grid_partition(
         }
     }
 
+    // Store residual predictor h^{(-A)} across all off-diagonal pairs in governed slices
     std::vector<double> h_base(static_cast<std::size_t>(N) * N * n_slices, 0.0);
     for (int u = 0; u < N; ++u) {
         for (int v = 0; v < N; ++v) {
-            if (u == v || (!in_active_set[u] && !in_active_set[v])) {
+            if (u == v) {
                 continue;
             }
             for (int s = 0; s < n_slices; ++s) {
@@ -281,7 +359,7 @@ inline bool update_grid_partition(
 
     auto sample_and_logpdf_block = [&](double sum_w, double sum_r, double& val, bool do_sample) -> double {
         const double post_var = 1.0 / (inv_var_A + sum_w);
-        const double post_mean = post_var * (mu_A * inv_var_A + sum_r);
+        const double post_mean = post_var * sum_r;
         if (do_sample) {
             val = post_mean + std::sqrt(post_var) * std_norm(rng);
         }
@@ -464,67 +542,69 @@ inline bool update_grid_partition(
         return log_q;
     };
 
-    auto active_aug_loglik_split = [&](const std::vector<int>& sub_label,
-                                       const std::vector<detail::SplitBlockParams>& sp_vec) -> double {
-        double ll = 0.0;
-        for (int u = 0; u < N; ++u) {
-            for (int v = 0; v < N; ++v) {
-                if (u == v || (!in_active_set[u] && !in_active_set[v])) {
-                    continue;
-                }
-                for (int s = 0; s < n_slices; ++s) {
-                    const int l = governed_slices[s].first;
-                    const int t = governed_slices[s].second;
-                    const auto& sp = sp_vec[s];
-
-                    double a_uv = 0.0;
-                    if (in_active_set[u] && in_active_set[v]) {
-                        const int lu = sub_label[u];
-                        const int lv = sub_label[v];
-                        a_uv = (lu == 0) ? ((lv == 0) ? sp.a_aa : sp.a_ab)
-                                         : ((lv == 0) ? sp.a_ba : sp.a_bb);
-                    } else if (in_active_set[u]) {
-                        const int c = orig_to_other[pi.assignment(v)];
-                        a_uv = (sub_label[u] == 0) ? sp.a_ac[c] : sp.a_bc[c];
-                    } else {
-                        const int c = orig_to_other[pi.assignment(u)];
-                        a_uv = (sub_label[v] == 0) ? sp.a_ca[c] : sp.a_cb[c];
-                    }
-
-                    const std::size_t flat = (static_cast<std::size_t>(u) * N + v) * n_slices + s;
-                    const double h = h_base[flat] + a_uv;
-                    const double w = state.omega(u, v, l, t);
-                    const double z = state.z(u, v, l, t, Y);
-                    ll += z * h - 0.5 * w * h * h;
-                }
+    auto build_centered_split_matrix = [&](int s, const detail::SplitBlockParams& sp) {
+        const int new_K = K_other + 2;
+        const auto& A_old = grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second);
+        std::vector<double> mat(static_cast<std::size_t>(new_K) * new_K, 0.0);
+        for (int r = 0; r < K_other; ++r) {
+            for (int c = 0; c < K_other; ++c) {
+                mat[static_cast<std::size_t>(r) * new_K + c] =
+                    A_old(other_orig_ids[r], other_orig_ids[c]);
             }
+            mat[static_cast<std::size_t>(r) * new_K + K_other] = sp.a_ca[r];
+            mat[static_cast<std::size_t>(r) * new_K + (K_other + 1)] = sp.a_cb[r];
         }
-        return ll;
+        for (int c = 0; c < K_other; ++c) {
+            mat[static_cast<std::size_t>(K_other) * new_K + c] = sp.a_ac[c];
+            mat[static_cast<std::size_t>(K_other + 1) * new_K + c] = sp.a_bc[c];
+        }
+        mat[static_cast<std::size_t>(K_other) * new_K + K_other] = sp.a_aa;
+        mat[static_cast<std::size_t>(K_other) * new_K + (K_other + 1)] = sp.a_ab;
+        mat[static_cast<std::size_t>(K_other + 1) * new_K + K_other] = sp.a_ba;
+        mat[static_cast<std::size_t>(K_other + 1) * new_K + (K_other + 1)] = sp.a_bb;
+        detail::center_flat_matrix(mat);
+        return mat;
     };
 
-    auto active_aug_loglik_merged = [&](const std::vector<detail::MergedBlockParams>& mp_vec) -> double {
+    auto build_centered_merged_matrix = [&](int s, const detail::MergedBlockParams& mp) {
+        const int new_K = K_other + 1;
+        std::vector<double> mat(static_cast<std::size_t>(new_K) * new_K, 0.0);
+        if (new_K <= 1) {
+            return mat;
+        }
+        const auto& A_old = grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second);
+        for (int r = 0; r < K_other; ++r) {
+            for (int c = 0; c < K_other; ++c) {
+                mat[static_cast<std::size_t>(r) * new_K + c] =
+                    A_old(other_orig_ids[r], other_orig_ids[c]);
+            }
+            mat[static_cast<std::size_t>(r) * new_K + K_other] = mp.a_cg[r];
+        }
+        for (int c = 0; c < K_other; ++c) {
+            mat[static_cast<std::size_t>(K_other) * new_K + c] = mp.a_gc[c];
+        }
+        mat[static_cast<std::size_t>(K_other) * new_K + K_other] = mp.a_gg;
+        detail::center_flat_matrix(mat);
+        return mat;
+    };
+
+    auto full_aug_loglik_slices = [&](int K_mat,
+                                      const std::vector<std::vector<double>>& mats_s,
+                                      const std::vector<int>& z_assign) -> double {
         double ll = 0.0;
         for (int u = 0; u < N; ++u) {
+            const int gu = z_assign[u];
             for (int v = 0; v < N; ++v) {
-                if (u == v || (!in_active_set[u] && !in_active_set[v])) {
+                if (u == v) {
                     continue;
                 }
+                const int gv = z_assign[v];
+                const std::size_t gk = static_cast<std::size_t>(gu) * K_mat + gv;
                 for (int s = 0; s < n_slices; ++s) {
                     const int l = governed_slices[s].first;
                     const int t = governed_slices[s].second;
-                    const auto& mp = mp_vec[s];
-
-                    double a_uv = 0.0;
-                    if (in_active_set[u] && in_active_set[v]) {
-                        a_uv = mp.a_gg;
-                    } else if (in_active_set[u]) {
-                        a_uv = mp.a_gc[orig_to_other[pi.assignment(v)]];
-                    } else {
-                        a_uv = mp.a_cg[orig_to_other[pi.assignment(u)]];
-                    }
-
                     const std::size_t flat = (static_cast<std::size_t>(u) * N + v) * n_slices + s;
-                    const double h = h_base[flat] + a_uv;
+                    const double h = h_base[flat] + mats_s[s][gk];
                     const double w = state.omega(u, v, l, t);
                     const double z = state.z(u, v, l, t, Y);
                     ll += z * h - 0.5 * w * h * h;
@@ -546,27 +626,44 @@ inline bool update_grid_partition(
         return diff;
     };
 
+    std::vector<int> orig_sub_label(N, -1);
+    if (!is_split) {
+        orig_sub_label[i1] = 0;
+        orig_sub_label[i2] = 1;
+        for (int m : S_nodes) {
+            orig_sub_label[m] = (pi.assignment(m) == g1_orig) ? 0 : 1;
+        }
+    }
+
     std::vector<int> launch_label(N, -1);
     launch_label[i1] = 0;
     launch_label[i2] = 1;
     for (int m : S_nodes) {
-        launch_label[m] = (unif(rng) < 0.5) ? 0 : 1;
+        launch_label[m] = is_split
+            ? ((unif(rng) < 0.5) ? 0 : 1)
+            : orig_sub_label[m];
     }
 
     std::vector<detail::SplitBlockParams> sp_vec(n_slices);
     std::vector<detail::MergedBlockParams> mp_vec(n_slices);
     for (int s = 0; s < n_slices; ++s) {
-        sp_vec[s].a_ac.assign(K_other, mu_A);
-        sp_vec[s].a_bc.assign(K_other, mu_A);
-        sp_vec[s].a_ca.assign(K_other, mu_A);
-        sp_vec[s].a_cb.assign(K_other, mu_A);
-        mp_vec[s].a_gc.assign(K_other, mu_A);
-        mp_vec[s].a_cg.assign(K_other, mu_A);
+        sp_vec[s].a_ac.assign(K_other, 0.0);
+        sp_vec[s].a_bc.assign(K_other, 0.0);
+        sp_vec[s].a_ca.assign(K_other, 0.0);
+        sp_vec[s].a_cb.assign(K_other, 0.0);
+        mp_vec[s].a_gc.assign(K_other, 0.0);
+        mp_vec[s].a_cg.assign(K_other, 0.0);
     }
 
     for (int scan = 0; scan < move_cfg.n_rgsm_scans; ++scan) {
         gibbs_split_blocks(launch_label, sp_vec, true);
         gibbs_split_allocations(launch_label, sp_vec, launch_label, true);
+    }
+
+    std::vector<std::vector<double>> curr_mats(n_slices);
+    for (int s = 0; s < n_slices; ++s) {
+        curr_mats[s] =
+            grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second).raw_matrix();
     }
 
     if (is_split) {
@@ -606,20 +703,15 @@ inline bool update_grid_partition(
         const double log_eppf_diff =
             partitions::GnedinPartition::log_eppf_from_sizes(N, prop_sizes, pi.gamma()) - pi.log_eppf();
 
+        const int new_K = K_other + 2;
+        std::vector<std::vector<double>> new_mats(n_slices);
         double log_prior_diff = 0.0;
-        const auto& ref_A = grid_blocks.slice_block(governed_slices[0].first, governed_slices[0].second);
         for (int s = 0; s < n_slices; ++s) {
-            const auto& sp = sp_vec[s];
-            const auto& mp = mp_vec[s];
-            double lp_sp = ref_A.entry_log_prior(sp.a_aa) + ref_A.entry_log_prior(sp.a_ab)
-                           + ref_A.entry_log_prior(sp.a_ba) + ref_A.entry_log_prior(sp.a_bb);
-            double lp_mp = ref_A.entry_log_prior(mp.a_gg);
-            for (int c = 0; c < K_other; ++c) {
-                lp_sp += ref_A.entry_log_prior(sp.a_ac[c]) + ref_A.entry_log_prior(sp.a_bc[c])
-                         + ref_A.entry_log_prior(sp.a_ca[c]) + ref_A.entry_log_prior(sp.a_cb[c]);
-                lp_mp += ref_A.entry_log_prior(mp.a_gc[c]) + ref_A.entry_log_prior(mp.a_cg[c]);
-            }
-            log_prior_diff += (lp_sp - lp_mp);
+            new_mats[s] = build_centered_split_matrix(s, sp_vec[s]);
+            const auto& A_s = grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second);
+            log_prior_diff +=
+                detail::singular_zero_sum_log_prior(new_K, new_mats[s], log_2pi_var_A, inv_var_A)
+                - A_s.log_prior();
         }
 
         std::vector<int> new_z(N);
@@ -632,8 +724,8 @@ inline bool update_grid_partition(
         }
         partitions::GnedinPartition pi_prop(N, pi.gamma(), new_z);
 
-        const double log_lik_diff = active_aug_loglik_split(launch_label, sp_vec)
-                                    - active_aug_loglik_merged(mp_vec);
+        const double log_lik_diff = full_aug_loglik_slices(new_K, new_mats, new_z)
+                                    - full_aug_loglik_slices(K_orig, curr_mats, pi.assignments());
         const double log_alpha = log_lik_diff + log_eppf_diff + log_prior_diff
                                  + cpp_penalty_diff(pi_prop) + (log_q_merge - log_q_split);
 
@@ -641,38 +733,16 @@ inline bool update_grid_partition(
             return false;
         }
 
-        const int new_K = K_other + 2;
         for (int s = 0; s < n_slices; ++s) {
             const int l = governed_slices[s].first;
             const int t = governed_slices[s].second;
-            const auto& A_old = grid_blocks.slice_block(l, t);
-            const auto& sp = sp_vec[s];
-
-            std::vector<double> new_A(static_cast<std::size_t>(new_K) * new_K, mu_A);
-            for (int r = 0; r < K_other; ++r) {
-                for (int c = 0; c < K_other; ++c) {
-                    new_A[static_cast<std::size_t>(r) * new_K + c] =
-                        A_old(other_orig_ids[r], other_orig_ids[c]);
-                }
-                new_A[static_cast<std::size_t>(r) * new_K + K_other] = sp.a_ca[r];
-                new_A[static_cast<std::size_t>(r) * new_K + (K_other + 1)] = sp.a_cb[r];
-            }
-            for (int c = 0; c < K_other; ++c) {
-                new_A[static_cast<std::size_t>(K_other) * new_K + c] = sp.a_ac[c];
-                new_A[static_cast<std::size_t>(K_other + 1) * new_K + c] = sp.a_bc[c];
-            }
-            new_A[static_cast<std::size_t>(K_other) * new_K + K_other] = sp.a_aa;
-            new_A[static_cast<std::size_t>(K_other) * new_K + (K_other + 1)] = sp.a_ab;
-            new_A[static_cast<std::size_t>(K_other + 1) * new_K + K_other] = sp.a_ba;
-            new_A[static_cast<std::size_t>(K_other + 1) * new_K + (K_other + 1)] = sp.a_bb;
-
-            grid_blocks.slice_block(l, t).set_matrix(new_K, std::move(new_A));
+            grid_blocks.slice_block(l, t).set_matrix(new_K, std::move(new_mats[s]));
         }
 
         pi = std::move(pi_prop);
         for (int u = 0; u < N; ++u) {
             for (int v = 0; v < N; ++v) {
-                if (u == v || (!in_active_set[u] && !in_active_set[v])) {
+                if (u == v) {
                     continue;
                 }
                 for (int s = 0; s < n_slices; ++s) {
@@ -686,15 +756,6 @@ inline bool update_grid_partition(
         }
         return true;
     } else {
-        std::vector<int> orig_sub_label(N, -1);
-        for (int u = 0; u < N; ++u) {
-            if (pi.assignment(u) == g1_orig) {
-                orig_sub_label[u] = 0;
-            } else if (pi.assignment(u) == g2_orig) {
-                orig_sub_label[u] = 1;
-            }
-        }
-
         std::vector<detail::SplitBlockParams> orig_sp_vec(n_slices);
         for (int s = 0; s < n_slices; ++s) {
             const auto& A_s = grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second);
@@ -732,20 +793,15 @@ inline bool update_grid_partition(
         const double log_eppf_diff =
             partitions::GnedinPartition::log_eppf_from_sizes(N, prop_sizes, pi.gamma()) - pi.log_eppf();
 
+        const int new_K = K_other + 1;
+        std::vector<std::vector<double>> new_mats(n_slices);
         double log_prior_diff = 0.0;
-        const auto& ref_A = grid_blocks.slice_block(governed_slices[0].first, governed_slices[0].second);
         for (int s = 0; s < n_slices; ++s) {
-            const auto& osp = orig_sp_vec[s];
-            const auto& mp = mp_vec[s];
-            double lp_sp = ref_A.entry_log_prior(osp.a_aa) + ref_A.entry_log_prior(osp.a_ab)
-                           + ref_A.entry_log_prior(osp.a_ba) + ref_A.entry_log_prior(osp.a_bb);
-            double lp_mp = ref_A.entry_log_prior(mp.a_gg);
-            for (int c = 0; c < K_other; ++c) {
-                lp_sp += ref_A.entry_log_prior(osp.a_ac[c]) + ref_A.entry_log_prior(osp.a_bc[c])
-                         + ref_A.entry_log_prior(osp.a_ca[c]) + ref_A.entry_log_prior(osp.a_cb[c]);
-                lp_mp += ref_A.entry_log_prior(mp.a_gc[c]) + ref_A.entry_log_prior(mp.a_cg[c]);
-            }
-            log_prior_diff += (lp_mp - lp_sp);
+            new_mats[s] = build_centered_merged_matrix(s, mp_vec[s]);
+            const auto& A_s = grid_blocks.slice_block(governed_slices[s].first, governed_slices[s].second);
+            log_prior_diff +=
+                detail::singular_zero_sum_log_prior(new_K, new_mats[s], log_2pi_var_A, inv_var_A)
+                - A_s.log_prior();
         }
 
         std::vector<int> new_z(N);
@@ -754,8 +810,8 @@ inline bool update_grid_partition(
         }
         partitions::GnedinPartition pi_prop(N, pi.gamma(), new_z);
 
-        const double log_lik_diff = active_aug_loglik_merged(mp_vec)
-                                    - active_aug_loglik_split(orig_sub_label, orig_sp_vec);
+        const double log_lik_diff = full_aug_loglik_slices(new_K, new_mats, new_z)
+                                    - full_aug_loglik_slices(K_orig, curr_mats, pi.assignments());
         const double log_alpha = log_lik_diff + log_eppf_diff + log_prior_diff
                                  + cpp_penalty_diff(pi_prop) + (log_q_split - log_q_merge);
 
@@ -763,33 +819,16 @@ inline bool update_grid_partition(
             return false;
         }
 
-        const int new_K = K_other + 1;
         for (int s = 0; s < n_slices; ++s) {
             const int l = governed_slices[s].first;
             const int t = governed_slices[s].second;
-            const auto& A_old = grid_blocks.slice_block(l, t);
-            const auto& mp = mp_vec[s];
-
-            std::vector<double> new_A(static_cast<std::size_t>(new_K) * new_K, mu_A);
-            for (int r = 0; r < K_other; ++r) {
-                for (int c = 0; c < K_other; ++c) {
-                    new_A[static_cast<std::size_t>(r) * new_K + c] =
-                        A_old(other_orig_ids[r], other_orig_ids[c]);
-                }
-                new_A[static_cast<std::size_t>(r) * new_K + K_other] = mp.a_cg[r];
-            }
-            for (int c = 0; c < K_other; ++c) {
-                new_A[static_cast<std::size_t>(K_other) * new_K + c] = mp.a_gc[c];
-            }
-            new_A[static_cast<std::size_t>(K_other) * new_K + K_other] = mp.a_gg;
-
-            grid_blocks.slice_block(l, t).set_matrix(new_K, std::move(new_A));
+            grid_blocks.slice_block(l, t).set_matrix(new_K, std::move(new_mats[s]));
         }
 
         pi = std::move(pi_prop);
         for (int u = 0; u < N; ++u) {
             for (int v = 0; v < N; ++v) {
-                if (u == v || (!in_active_set[u] && !in_active_set[v])) {
+                if (u == v) {
                     continue;
                 }
                 for (int s = 0; s < n_slices; ++s) {
@@ -808,8 +847,7 @@ inline bool update_grid_partition(
 /**
  * @brief Auxiliary exchange move (Murray et al., 2006; Paganin et al., 2021) for the
  * intractable normalizing constant Z(Pi_t, psi_T) in temporal CPP chains (Eqs. 2.15-2.16)
- * when t < T - 1. Conditions on the augmented slice likelihood, keeps slice block matrices
- * A^{(l,t)} dimension-synchronized, and updates state.H incrementally.
+ * when t < T - 1, preserving sum_{g,k} A^{(l,t)}_{g,k} = 0 and synchronizing state.H.
  *
  * @return true if the Metropolis-Hastings exchange proposal was accepted.
  */
@@ -839,8 +877,9 @@ inline bool exchange_move_temporal_normalizer(
     }
 
     const double gamma = pi_curr.gamma();
-    const double mu_A = grid_blocks.mu_A();
     const double sigma_A = grid_blocks.sigma_A();
+    const double inv_var_A = 1.0 / (sigma_A * sigma_A);
+    const double log_2pi_var_A = math::LOG_TWO_PI + 2.0 * std::log(sigma_A);
 
     std::uniform_int_distribution<int> node_dist(0, N - 1);
     std::uniform_real_distribution<double> unif(0.0, 1.0);
@@ -854,89 +893,70 @@ inline bool exchange_move_temporal_normalizer(
     const partitions::RemoveResult rem = pi_prop.remove_node(i);
     const int K_rem = pi_prop.K();
 
-    // Uniform choice among K_rem existing clusters (0..K_rem-1) and 1 new singleton (K_rem)
     std::uniform_int_distribution<int> cand_dist(0, K_rem);
     const int cand = cand_dist(rng);
     const bool opened_new = (cand == K_rem);
 
-    // Skip no-op self-transitions (same cluster or re-opening an identical singleton)
     if ((!rem.cluster_removed && cand == old_g) || (rem.cluster_removed && opened_new)) {
         return false;
     }
 
     pi_prop.assign_node(i, cand);
+    const int K_prop = pi_prop.K();
 
-    // 2. Draw auxiliary block parameters from Normal(mu_A, sigma_A^2) if opening a new cluster
+    // 2. Construct centered candidate block matrices A^{(l,t)}_{prop} for each governed layer
     const std::size_t n_gov = governed_layers.size();
-    std::vector<std::vector<double>> aux_out(n_gov);
-    std::vector<std::vector<double>> aux_in(n_gov);
-    std::vector<double> aux_self(n_gov, mu_A);
+    std::vector<std::vector<double>> prop_mats(n_gov);
+    double log_block_prior_diff = 0.0;
 
-    if (opened_new) {
-        for (std::size_t idx = 0; idx < n_gov; ++idx) {
-            aux_out[idx].resize(K_rem);
-            aux_in[idx].resize(K_rem);
-            aux_self[idx] = mu_A + sigma_A * std_norm(rng);
+    for (std::size_t idx = 0; idx < n_gov; ++idx) {
+        const int l = governed_layers[idx];
+        predictors::BlockEffect A_copy = grid_blocks.slice_block(l, t);
+        if (rem.cluster_removed) {
+            A_copy.on_cluster_removed(rem, old_g);
+        } else if (opened_new) {
+            std::vector<double> aux_out(K_rem, 0.0);
+            std::vector<double> aux_in(K_rem, 0.0);
+            const double aux_self = sigma_A * std_norm(rng);
             for (int c = 0; c < K_rem; ++c) {
-                aux_out[idx][c] = mu_A + sigma_A * std_norm(rng);
-                aux_in[idx][c] = mu_A + sigma_A * std_norm(rng);
+                aux_out[c] = sigma_A * std_norm(rng);
+                aux_in[c] = sigma_A * std_norm(rng);
             }
+            A_copy.on_cluster_added(aux_out, aux_in, aux_self);
         }
+        prop_mats[idx] = A_copy.raw_matrix();
+        log_block_prior_diff +=
+            detail::singular_zero_sum_log_prior(K_prop, prop_mats[idx], log_2pi_var_A, inv_var_A)
+            - grid_blocks.slice_block(l, t).log_prior();
     }
 
-    // Maps reduced cluster index in pi_rem back to its original index in A_lt
-    auto map_rem_to_orig = [&](int c_rem) noexcept -> int {
-        if (rem.cluster_removed && rem.swapped_from != old_g && c_rem == old_g) {
-            return rem.swapped_from;
-        }
-        return c_rem;
-    };
-
-    // 3. Augmented Polya-Gamma / CRT log-likelihood difference on dyads touching node i
+    // 3. Augmented Polya-Gamma / CRT log-likelihood difference across all off-diagonal pairs
     double log_lik_diff = 0.0;
     for (std::size_t idx = 0; idx < n_gov; ++idx) {
         const int l = governed_layers[idx];
-        const auto& A_lt = grid_blocks.slice_block(l, t);
+        const auto& A_curr = grid_blocks.slice_block(l, t);
+        const auto& mat_prop = prop_mats[idx];
 
-        for (int j = 0; j < N; ++j) {
-            if (i == j) {
-                continue;
+        for (int u = 0; u < N; ++u) {
+            const int gu_curr = pi_curr.assignment(u);
+            const int gu_prop = pi_prop.assignment(u);
+            for (int v = 0; v < N; ++v) {
+                if (u == v) {
+                    continue;
+                }
+                const int gv_curr = pi_curr.assignment(v);
+                const int gv_prop = pi_prop.assignment(v);
+
+                const double h_curr = state.H(u, v, l, t);
+                const double h_base = h_curr - A_curr(gu_curr, gv_curr);
+                const double h_prop =
+                    h_base + mat_prop[static_cast<std::size_t>(gu_prop) * K_prop + gv_prop];
+
+                const double w = state.omega(u, v, l, t);
+                const double z = state.z(u, v, l, t, Y);
+                log_lik_diff += (z * h_prop - 0.5 * w * h_prop * h_prop)
+                                - (z * h_curr - 0.5 * w * h_curr * h_curr);
             }
-            const int gj_curr = pi_curr.assignment(j);
-            const double a_ij_curr = A_lt(old_g, gj_curr);
-            const double a_ji_curr = A_lt(gj_curr, old_g);
-
-            const double h_ij_curr = state.H(i, j, l, t);
-            const double h_ji_curr = state.H(j, i, l, t);
-            const double h_ij_base = h_ij_curr - a_ij_curr;
-            const double h_ji_base = h_ji_curr - a_ji_curr;
-
-            const int gj_prop = pi_prop.assignment(j);
-            double a_ij_prop = 0.0;
-            double a_ji_prop = 0.0;
-            if (opened_new) {
-                a_ij_prop = aux_out[idx][gj_prop];
-                a_ji_prop = aux_in[idx][gj_prop];
-            } else {
-                const int g_orig = map_rem_to_orig(cand);
-                const int k_orig = map_rem_to_orig(gj_prop);
-                a_ij_prop = A_lt(g_orig, k_orig);
-                a_ji_prop = A_lt(k_orig, g_orig);
-            }
-
-            const double h_ij_prop = h_ij_base + a_ij_prop;
-            const double h_ji_prop = h_ji_base + a_ji_prop;
-
-            const double w_ij = state.omega(i, j, l, t);
-            const double z_ij = state.z(i, j, l, t, Y);
-            const double w_ji = state.omega(j, i, l, t);
-            const double z_ji = state.z(j, i, l, t, Y);
-
-            log_lik_diff +=
-                ((z_ij * h_ij_prop - 0.5 * w_ij * h_ij_prop * h_ij_prop) -
-                 (z_ij * h_ij_curr - 0.5 * w_ij * h_ij_curr * h_ij_curr)) +
-                ((z_ji * h_ji_prop - 0.5 * w_ji * h_ji_prop * h_ji_prop) -
-                 (z_ji * h_ji_curr - 0.5 * w_ji * h_ji_curr * h_ji_curr));
         }
     }
 
@@ -980,52 +1000,35 @@ inline bool exchange_move_temporal_normalizer(
         -psi_T * (partitions::variation_of_information(pi_aux, pi_prop) -
                   partitions::variation_of_information(pi_aux, pi_curr));
 
-    const double log_alpha = log_lik_diff + log_gnedin_diff + log_cpp_diff + log_exchange_ratio;
+    const double log_alpha =
+        log_lik_diff + log_block_prior_diff + log_gnedin_diff + log_cpp_diff + log_exchange_ratio;
     if (std::log(std::max(1e-300, unif(rng))) >= log_alpha) {
         return false;
     }
 
-    // 7. Accepted: update slice block matrices A^{(l,t)} and state.H consistently
+    // 7. Accepted: update slice block matrices A^{(l,t)} and state.H across all off-diagonal pairs
     for (std::size_t idx = 0; idx < n_gov; ++idx) {
         const int l = governed_layers[idx];
         auto& A_lt = grid_blocks.slice_block(l, t);
 
-        // Subtract old block contributions for node i
-        for (int j = 0; j < N; ++j) {
-            if (i == j) {
-                continue;
-            }
-            const int gj_old = pi_curr.assignment(j);
-            state.H(i, j, l, t) -= A_lt(old_g, gj_old);
-            state.H(j, i, l, t) -= A_lt(gj_old, old_g);
-        }
-
-        // Resize A_lt cleanly while preserving existing block parameters
-        if (rem.cluster_removed) {
-            A_lt.on_cluster_removed(rem, old_g);
-        } else if (opened_new) {
-            const int new_K = K_rem + 1;
-            std::vector<double> new_A(static_cast<std::size_t>(new_K) * new_K, mu_A);
-            for (int r = 0; r < K_rem; ++r) {
-                for (int c = 0; c < K_rem; ++c) {
-                    new_A[static_cast<std::size_t>(r) * new_K + c] = A_lt(r, c);
+        for (int u = 0; u < N; ++u) {
+            const int gu_old = pi_curr.assignment(u);
+            for (int v = 0; v < N; ++v) {
+                if (u != v) {
+                    state.H(u, v, l, t) -= A_lt(gu_old, pi_curr.assignment(v));
                 }
-                new_A[static_cast<std::size_t>(K_rem) * new_K + r] = aux_out[idx][r];
-                new_A[static_cast<std::size_t>(r) * new_K + K_rem] = aux_in[idx][r];
             }
-            new_A[static_cast<std::size_t>(K_rem) * new_K + K_rem] = aux_self[idx];
-            A_lt.set_matrix(new_K, std::move(new_A));
         }
 
-        // Add new block contributions for node i
-        const int new_g = pi_prop.assignment(i);
-        for (int j = 0; j < N; ++j) {
-            if (i == j) {
-                continue;
+        A_lt.set_matrix(K_prop, std::move(prop_mats[idx]));
+
+        for (int u = 0; u < N; ++u) {
+            const int gu_new = pi_prop.assignment(u);
+            for (int v = 0; v < N; ++v) {
+                if (u != v) {
+                    state.H(u, v, l, t) += A_lt(gu_new, pi_prop.assignment(v));
+                }
             }
-            const int gj_new = pi_prop.assignment(j);
-            state.H(i, j, l, t) += A_lt(new_g, gj_new);
-            state.H(j, i, l, t) += A_lt(gj_new, new_g);
         }
     }
 
@@ -1101,7 +1104,7 @@ public:
         // 1. Polya-Gamma auxiliary variables
         state_.sample_polya_gamma(Y_, rng_);
 
-        // 2. Slice block log-intensities A^{(l,t)}
+        // 2. Zero-sum slice block log-intensities A^{(l,t)}
         grid_blocks_.update_all_blocks(Y_, state_, rng_);
 
         // 3. Constrained node degree propensities a^{out}, a^{in}
