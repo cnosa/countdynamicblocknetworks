@@ -253,9 +253,6 @@ public:
                 // Exact precision-weighted projection onto 1_{K^2}^T vec(A^{(l,t)}) = 0
                 const double lagrange_mult = sum_tilde_A / sum_inv_tau;
                 std::vector<double> delta_A(K_sq, 0.0);
-                for (std::size_t gk = 0; gk < K_sq; ++gk) {
-                    const double new_a = tilde_A[gk] - lagrange_mult * inv_tau[gk];
-                }
                 for (int g = 0; g < K_curr; ++g) {
                     for (int k = 0; k < K_curr; ++k) {
                         const std::size_t gk = static_cast<std::size_t>(g) * K_curr + k;

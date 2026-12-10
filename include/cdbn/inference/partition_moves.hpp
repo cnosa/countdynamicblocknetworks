@@ -23,6 +23,7 @@
 #include "cdbn/predictors/block_effect.hpp"
 #include "cdbn/predictors/degree_effect.hpp"
 #include "cdbn/predictors/intercept_effect.hpp"
+#include "cdbn/predictors/joint_structural_updater.hpp"
 
 namespace cdbn::inference {
 
@@ -1228,9 +1229,8 @@ public:
 private:
     void step_pg_and_linear_params() {
         state_.sample_polya_gamma(Y_, rng_);
-        intercept_.update(Y_, state_, rng_);
-        blocks_.update(Y_, pi_, state_, rng_);
-        degrees_.update(Y_, state_, rng_);
+        predictors::update_joint_structural_block(
+            Y_, state_, rng_, &intercept_, &degrees_, &pi_, &blocks_, nullptr);
     }
 
     data::NetworkTensor Y_;

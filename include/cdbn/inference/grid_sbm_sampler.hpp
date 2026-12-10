@@ -17,6 +17,7 @@
 #include "cdbn/partitions/gnedin_partition.hpp"
 #include "cdbn/predictors/degree_effect.hpp"
 #include "cdbn/predictors/grid_block_effect.hpp"
+#include "cdbn/predictors/joint_structural_updater.hpp"
 
 namespace cdbn::inference {
 
@@ -1104,16 +1105,15 @@ public:
         // 1. Polya-Gamma auxiliary variables
         state_.sample_polya_gamma(Y_, rng_);
 
-        // 2. Zero-sum slice block log-intensities A^{(l,t)}
-        grid_blocks_.update_all_blocks(Y_, state_, rng_);
+        // 2. Joint exact Gaussian Gibbs draw for (a^{out}, a^{in}, A^{(l,t)})
+        //    projected onto all zero-sum identifiability hyperplanes
+        predictors::update_joint_structural_block(
+            Y_, state_, rng_, nullptr, &degrees_, nullptr, nullptr, &grid_blocks_);
 
-        // 3. Constrained node degree propensities a^{out}, a^{in}
-        degrees_.update(Y_, state_, rng_);
-
-        // 4. CRT latent counts and dispersion parameter r
+        // 3. CRT latent counts and dispersion parameter r
         state_.sample_crt_and_dispersion(Y_, rng_);
 
-        // 5. Grid partition updates with scale-invariant CPP penalties
+        // 4. Grid partition updates with scale-invariant CPP penalties
         switch (grid_blocks_.mode()) {
             case predictors::PartitionIndexingMode::Shared: {
                 std::vector<std::pair<int, int>> slices;

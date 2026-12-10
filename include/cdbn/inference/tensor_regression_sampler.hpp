@@ -20,6 +20,7 @@
 #include "cdbn/predictors/degree_effect.hpp"
 #include "cdbn/predictors/grid_block_effect.hpp"
 #include "cdbn/predictors/intercept_effect.hpp"
+#include "cdbn/predictors/joint_structural_updater.hpp"
 #include "cdbn/predictors/mltr_effect.hpp"
 
 namespace cdbn::inference {
@@ -190,15 +191,18 @@ public:
     void step_continuous_only() {
         state_.sample_polya_gamma(Y_, rng_);
 
-        if (cfg_.use_degrees) {
-            degrees_.update(Y_, state_, rng_);
+        if (cfg_.use_intercept || cfg_.use_degrees || cfg_.use_blocks) {
+            predictors::update_joint_structural_block(
+                Y_,
+                state_,
+                rng_,
+                cfg_.use_intercept ? &intercept_ : nullptr,
+                cfg_.use_degrees ? &degrees_ : nullptr,
+                nullptr,
+                nullptr,
+                cfg_.use_blocks ? &grid_blocks_ : nullptr);
         }
-        if (cfg_.use_intercept) {
-            intercept_.update(Y_, state_, rng_);
-        }
-        if (cfg_.use_blocks) {
-            grid_blocks_.update_all_blocks(Y_, state_, rng_);
-        }
+
         if (mltr_) {
             mltr_->update(Y_, state_, rng_);
         }
@@ -218,15 +222,18 @@ public:
     void step() {
         state_.sample_polya_gamma(Y_, rng_);
 
-        if (cfg_.use_degrees) {
-            degrees_.update(Y_, state_, rng_);
+        if (cfg_.use_intercept || cfg_.use_degrees || cfg_.use_blocks) {
+            predictors::update_joint_structural_block(
+                Y_,
+                state_,
+                rng_,
+                cfg_.use_intercept ? &intercept_ : nullptr,
+                cfg_.use_degrees ? &degrees_ : nullptr,
+                nullptr,
+                nullptr,
+                cfg_.use_blocks ? &grid_blocks_ : nullptr);
         }
-        if (cfg_.use_intercept) {
-            intercept_.update(Y_, state_, rng_);
-        }
-        if (cfg_.use_blocks) {
-            grid_blocks_.update_all_blocks(Y_, state_, rng_);
-        }
+
         if (mltr_) {
             mltr_->update(Y_, state_, rng_);
         }

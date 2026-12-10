@@ -54,6 +54,14 @@ public:
     int t_start() const noexcept { return t_start_; }
     int T_eff() const noexcept { return T_eff_; }
 
+    double m0() const noexcept { return m0_; }
+    double sigma_mu0() const noexcept { return sigma_mu0_; }
+    double sigma_alpha() const noexcept { return sigma_alpha_; }
+    double sigma_delta() const noexcept { return sigma_delta_; }
+    double inv_var_mu0() const noexcept { return inv_var_mu0_; }
+    double inv_var_alpha() const noexcept { return inv_var_alpha_; }
+    double inv_var_delta() const noexcept { return inv_var_delta_; }
+
     double mu0() const noexcept { return mu0_; }
     const std::vector<double>& alpha() const noexcept { return alpha_; }
     const std::vector<double>& delta() const noexcept { return delta_; }
