@@ -4,22 +4,25 @@ project(cdbn LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Asegurar modo Release por defecto en generadores de configuración única (Ninja/Make)
+# Asegurar modo Release por defecto tanto en generadores single-config (Ninja/Make)
+# como multi-config (Visual Studio en Windows)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
+elseif(CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_CONFIGURATION_TYPES "Release" CACHE STRING "Build configurations" FORCE)
 endif()
 
 # Librería header-only principal
 add_library(cdbn INTERFACE)
 target_include_directories(cdbn INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-find_package(OpenMP)
+find_package(OpenMP REQUIRED)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(cdbn INTERFACE OpenMP::OpenMP_CXX)
 endif()
 
 if(MSVC)
-    target_compile_options(cdbn INTERFACE $<$<CONFIG:Release>:/O2 /arch:AVX2>)
+    target_compile_options(cdbn INTERFACE $<$<CONFIG:Release>:/O2 /Oi /Ot /arch:AVX2>)
 else()
     target_compile_options(cdbn INTERFACE $<$<CONFIG:Release>:-O3 -march=native>)
 endif()

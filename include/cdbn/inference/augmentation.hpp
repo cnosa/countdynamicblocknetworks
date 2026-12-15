@@ -7,6 +7,10 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "cdbn/data/network_tensor.hpp"
 #include "cdbn/distributions/crt.hpp"
 #include "cdbn/distributions/polya_gamma.hpp"
@@ -14,13 +18,24 @@
 
 namespace cdbn::inference {
 
+namespace detail {
+
+inline uint64_t aug_splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+}  // namespace detail
+
 /**
  * @brief Data-augmentation state (Omega, L, H, r) for the Negative Binomial
  * log-ratio likelihood y_{i,j,l,t} ~ NB(r * exp(h_{i,j,l,t}), r)
  * (Sections 2.3.2, 3.2, 4.3, and 5.4; Eqs. 3.7-3.9, 3.13-3.14).
  *
- * Supports inverse temperature beta in (0, 1] for Parallel Tempering (default beta = 1.0),
- * leaving all standard samplers (beta = 1.0) completely unchanged.
+ * Parallelized with OpenMP across active off-diagonal entries while preserving
+ * exact reproducibility via per-row SplitMix64 seeding.
  */
 class AugmentationState {
 public:
@@ -128,21 +143,27 @@ public:
 
     /**
      * @brief Step 1 of Gibbs sampler: draws omega_{i,j,l,t} ~ PG(beta * (y_{i,j,l,t} + r), h_{i,j,l,t})
-     * independently across all active off-diagonal entries.
+     * in parallel across all active off-diagonal entries.
      */
     template <typename RNG>
     void sample_polya_gamma(const data::NetworkTensor& Y, RNG& rng) {
         validate_tensor_dims(Y);
+        const uint64_t base_seed = detail::aug_splitmix64(static_cast<uint64_t>(rng()));
+        const int T_eff = T_ - t_start_;
+        const std::size_t total_cells = static_cast<std::size_t>(N_) * N_ * L_ * T_eff;
+
+#pragma omp parallel for schedule(static) if (total_cells > 4096)
         for (int i = 0; i < N_; ++i) {
+            std::mt19937_64 rng_i(detail::aug_splitmix64(base_seed + static_cast<uint64_t>(i) * 1315423911ULL));
             for (int j = 0; j < N_; ++j) {
                 if (i == j) {
                     continue;
                 }
                 for (int l = 0; l < L_; ++l) {
-                    for (int t = t_start_; t < T_; ++t) {
-                        const std::size_t idx = index(i, j, l, t);
+                    std::size_t idx = index(i, j, l, t_start_);
+                    for (int t = t_start_; t < T_; ++t, ++idx) {
                         const double b = beta_ * (static_cast<double>(Y(i, j, l, t)) + r_);
-                        omega_[idx] = distributions::sample_pg(b, H_[idx], rng);
+                        omega_[idx] = distributions::sample_pg(b, H_[idx], rng_i);
                     }
                 }
             }
@@ -152,30 +173,40 @@ public:
     /**
      * @brief Step 4 of Gibbs sampler: draws l_{i,j,l,t} ~ CRT(y_{i,j,l,t}, r)
      * and updates r ~ Gamma(a_r + beta * sum l_{i,j,l,t}, b_r + beta * sum log(1 + exp(h_{i,j,l,t})))
-     * corresponding to the tempered likelihood [p(Y | H, r)]^beta.
+     * in parallel across active entries.
      */
     template <typename RNG>
     void sample_crt_and_dispersion(const data::NetworkTensor& Y, RNG& rng) {
         validate_tensor_dims(Y);
+        const uint64_t base_seed = detail::aug_splitmix64(static_cast<uint64_t>(rng()));
+        const int T_eff = T_ - t_start_;
+        const std::size_t total_cells = static_cast<std::size_t>(N_) * N_ * L_ * T_eff;
+
         int64_t total_tables = 0;
         double total_log1pexp = 0.0;
 
+#pragma omp parallel for schedule(static) reduction(+ : total_tables, total_log1pexp) if (total_cells > 4096)
         for (int i = 0; i < N_; ++i) {
+            std::mt19937_64 rng_i(detail::aug_splitmix64(base_seed + static_cast<uint64_t>(i) * 2654435761ULL));
+            int64_t local_tables = 0;
+            double local_log1pexp = 0.0;
             for (int j = 0; j < N_; ++j) {
                 if (i == j) {
                     continue;
                 }
                 for (int l = 0; l < L_; ++l) {
-                    for (int t = t_start_; t < T_; ++t) {
-                        const std::size_t idx = index(i, j, l, t);
+                    std::size_t idx = index(i, j, l, t_start_);
+                    for (int t = t_start_; t < T_; ++t, ++idx) {
                         const int64_t y_val = Y(i, j, l, t);
-                        const int64_t tables = distributions::sample_crt(y_val, r_, rng);
+                        const int64_t tables = distributions::sample_crt(y_val, r_, rng_i);
                         crt_L_[idx] = tables;
-                        total_tables += tables;
-                        total_log1pexp += math::log1pexp(H_[idx]);
+                        local_tables += tables;
+                        local_log1pexp += math::log1pexp(H_[idx]);
                     }
                 }
             }
+            total_tables += local_tables;
+            total_log1pexp += local_log1pexp;
         }
 
         const double post_shape = a_r_ + beta_ * static_cast<double>(total_tables);
@@ -191,22 +222,28 @@ public:
     double log_likelihood(const data::NetworkTensor& Y) const {
         validate_tensor_dims(Y);
         const double lgamma_r = std::lgamma(r_);
+        const int T_eff = T_ - t_start_;
+        const std::size_t total_cells = static_cast<std::size_t>(N_) * N_ * L_ * T_eff;
         double ll = 0.0;
 
+#pragma omp parallel for schedule(static) reduction(+ : ll) if (total_cells > 4096)
         for (int i = 0; i < N_; ++i) {
+            double local_ll = 0.0;
             for (int j = 0; j < N_; ++j) {
                 if (i == j) {
                     continue;
                 }
                 for (int l = 0; l < L_; ++l) {
-                    for (int t = t_start_; t < T_; ++t) {
+                    std::size_t idx = index(i, j, l, t_start_);
+                    for (int t = t_start_; t < T_; ++t, ++idx) {
                         const double y_val = static_cast<double>(Y(i, j, l, t));
-                        const double h_val = H(i, j, l, t);
-                        ll += std::lgamma(y_val + r_) - lgamma_r - std::lgamma(y_val + 1.0)
-                              + y_val * h_val - (y_val + r_) * math::log1pexp(h_val);
+                        const double h_val = H_[idx];
+                        local_ll += std::lgamma(y_val + r_) - lgamma_r - std::lgamma(y_val + 1.0)
+                                    + y_val * h_val - (y_val + r_) * math::log1pexp(h_val);
                     }
                 }
             }
+            ll += local_ll;
         }
         return ll;
     }
@@ -223,8 +260,8 @@ public:
                     continue;
                 }
                 for (int l = 0; l < L_; ++l) {
-                    for (int t = t_start_; t < T_; ++t) {
-                        const std::size_t idx = index(i, j, l, t);
+                    std::size_t idx = index(i, j, l, t_start_);
+                    for (int t = t_start_; t < T_; ++t, ++idx) {
                         const double z_val = 0.5 * beta_ * (static_cast<double>(Y(i, j, l, t)) - r_);
                         const double h_val = H_[idx];
                         pot += z_val * h_val - 0.5 * omega_[idx] * h_val * h_val;
