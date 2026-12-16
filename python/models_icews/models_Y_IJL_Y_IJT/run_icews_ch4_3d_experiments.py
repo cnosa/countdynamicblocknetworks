@@ -1370,15 +1370,10 @@ if __name__ == "__main__":
     BASE_DIR = Path(__file__).resolve().parent
     OUT_PKL = BASE_DIR / "icews_ch4_3d_results.pkl"
 
-    # Modes:
-    # - "PT_IJL_AND_CONVERGENCE_IJT": keeps ch3_baseline & cv_IJT_forecast from existing OUT_PKL,
-    #   re-runs multilayer_IJL, ablation_IJL & cv_IJL_5fold with Parallel Tempering (C=10),
-    #   and re-runs dynamic_IJT with extended burn-in (2500), higher thinning (14), and 4 RGSM scans.
-    # - "FULL_FRESH": runs everything from scratch.
-    RERUN_MODE = "PT_IJL_AND_CONVERGENCE_IJT"
+    RERUN_MODE = "WARM_POLISH_ALL"
 
     print("=================================================================")
-    print("  CHAPTER 4 EMPIRICAL SUITE: PT-MCMC (Y^{I,J,L}) & HIGH-ESS (Y^{I,J,T})")
+    print("  CHAPTER 4 EMPIRICAL SUITE: WARM POLISH (Y^{I,J,L} & Y^{I,J,T})")
     print("=================================================================")
 
     icews = load_icews_3d_projections(BASE_DIR)
@@ -1392,20 +1387,6 @@ if __name__ == "__main__":
     mu_A_ijt = compute_empirical_mu_A(Y_IJT, initial_r=init_r_ijt)
     sigma_A_val = 2.5
 
-    print(
-        f"Loaded Y_IJL shape={Y_IJL.shape} "
-        f"(total events={Y_IJL.sum():,}, init_r={init_r_ijl}, empirical mu_A={mu_A_ijl:.3f})"
-    )
-    print(
-        f"Loaded Y_IJT shape={Y_IJT.shape} "
-        f"(total events={Y_IJT.sum():,}, init_r={init_r_ijt}, empirical mu_A={mu_A_ijt:.3f})"
-    )
-
-    if RERUN_MODE == "FULL_FRESH" and OUT_PKL.exists():
-        backup_pkl = BASE_DIR / f"icews_ch4_3d_results_backup_{time.strftime('%Y%m%d_%H%M%S')}.pkl"
-        shutil.move(str(OUT_PKL), str(backup_pkl))
-        print(f"[FRESH RUN] Backed up previous results to: {backup_pkl.name}")
-
     if OUT_PKL.exists():
         print(f"\n[CHECKPOINT] Loading existing checkpoint from: {OUT_PKL}")
         with open(OUT_PKL, "rb") as f:
@@ -1413,175 +1394,126 @@ if __name__ == "__main__":
         for grp_name in ["ch3_baseline", "multilayer_IJL", "ablation_IJL", "dynamic_IJT", "cv_IJL_5fold", "cv_IJT_forecast"]:
             results_bundle.setdefault(grp_name, {})
 
-        if RERUN_MODE == "PT_IJL_AND_CONVERGENCE_IJT":
-            backup_pkl = BASE_DIR / f"icews_ch4_3d_pre_v4_backup_{time.strftime('%Y%m%d_%H%M%S')}.pkl"
+        if RERUN_MODE == "WARM_POLISH_ALL":
+            backup_pkl = BASE_DIR / f"icews_ch4_3d_pre_polish_backup_{time.strftime('%Y%m%d_%H%M%S')}.pkl"
             shutil.copy2(str(OUT_PKL), str(backup_pkl))
-            print(f"[UPGRADE] Backed up checkpoint to {backup_pkl.name}.")
-            print("[UPGRADE] Keeping ch3_baseline & cv_IJT_forecast; refreshing IJL (PT) and dynamic_IJT (High-ESS).")
-            results_bundle["multilayer_IJL"] = {}
-            results_bundle["ablation_IJL"] = {}
-            results_bundle["cv_IJL_5fold"] = {}
-            results_bundle["dynamic_IJT"] = {}
-            save_checkpoint(OUT_PKL, results_bundle)
+            print(f"[WARM POLISH] Backed up checkpoint to {backup_pkl.name}.")
     else:
-        results_bundle = {
-            "metadata": {
-                "N": N,
-                "L": L,
-                "T": T,
-                "init_r_ijl": init_r_ijl,
-                "init_r_ijt": init_r_ijt,
-                "mu_A_ijl": mu_A_ijl,
-                "mu_A_ijt": mu_A_ijt,
-                "sigma_A": sigma_A_val,
-                "actors": icews["actors"],
-                "layers": icews["layers"],
-                "time_labels": icews["time_labels"],
-                "raw_metadata": icews["metadata"],
-                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            },
-            "ch3_baseline": {},
-            "multilayer_IJL": {},
-            "ablation_IJL": {},
-            "dynamic_IJT": {},
-            "cv_IJL_5fold": {},
-            "cv_IJT_forecast": {},
-        }
+        raise FileNotFoundError(f"Checkpoint {OUT_PKL} not found for warm continuation.")
 
     # --------------------------------------------------------------------------
-    # STEP 1: Load Saved Chapter 3 Static Baseline
+    # STEP 1: Chapter 3 Baseline
     # --------------------------------------------------------------------------
-    if not results_bundle["ch3_baseline"]:
-        print("\n[1/5] Loading saved Chapter 3 Static Baseline (M3.1 PT-MCMC) & aligning metrics...")
-        res_ch3 = load_and_align_chapter3_baseline(BASE_DIR, Y_IJL, max_eval_draws=400)
-        results_bundle["ch3_baseline"] = res_ch3
-        save_checkpoint(OUT_PKL, results_bundle)
-    else:
-        print("\n[1/5] Chapter 3 Static Baseline already present in checkpoint. Skipping.")
-        res_ch3 = results_bundle["ch3_baseline"]
+    res_ch3 = results_bundle["ch3_baseline"]
     z_ch3_ref = res_ch3["z_vi"]
 
     # --------------------------------------------------------------------------
-    # STEP 2: Multilayer Suite (M4.1 - M4.3) + Ablation Study via PARALLEL TEMPERING
+    # STEP 2: Warm-Start Stationary Polish on Y^{I,J,L} (Single Cold Chain, No PT)
     # --------------------------------------------------------------------------
     Y_IJL_4d = np.ascontiguousarray(Y_IJL[:, :, :, None])
+    prev_ijl = results_bundle["multilayer_IJL"]
 
-    ijl_specs = [
-        ("multilayer_IJL", "M4.1", "Multilayer Shared DC-SBM (PT)", _core.PartitionIndexingMode.Shared, 0.0, 0.0, 0.15, False),
-        ("multilayer_IJL", "M4.2", "Multilayer Independent DC-SBM (PT)", _core.PartitionIndexingMode.PerLayer, 0.0, 0.0, 0.15, False),
-        ("multilayer_IJL", "M4.3_c0.25", "Multilayer CPP DC-SBM (c_L = 0.25, PT)", _core.PartitionIndexingMode.PerLayer, 0.25, 0.0, 0.15, False),
-        ("multilayer_IJL", "M4.3_c0.5", "Multilayer CPP DC-SBM (c_L = 0.50, PT)", _core.PartitionIndexingMode.PerLayer, 0.50, 0.0, 0.15, False),
-        ("multilayer_IJL", "M4.3_c1.0", "Multilayer CPP DC-SBM (c_L = 1.00, PT)", _core.PartitionIndexingMode.PerLayer, 1.00, 0.0, 0.15, False),
-        ("multilayer_IJL", "M4.3_c2.0", "Multilayer CPP DC-SBM (c_L = 2.00, PT)", _core.PartitionIndexingMode.PerLayer, 2.00, 0.0, 0.15, False),
-        ("ablation_IJL", "ABL_LayerDeg_c0.5", "CPP (c_L=0.5) + Layer-Specific Degrees (PT)", _core.PartitionIndexingMode.PerLayer, 0.50, 0.0, 0.15, True),
-        ("ablation_IJL", "ABL_LayerDeg_Indep", "Independent + Layer-Specific Degrees (PT)", _core.PartitionIndexingMode.PerLayer, 0.00, 0.0, 0.15, True),
-        ("ablation_IJL", "ABL_Gamma0.05_c0.5", "CPP (c_L=0.5) + Gnedin gamma=0.05 (PT)", _core.PartitionIndexingMode.PerLayer, 0.50, 0.0, 0.05, False),
-        ("ablation_IJL", "ABL_Gamma0.30_c0.5", "CPP (c_L=0.5) + Gnedin gamma=0.30 (PT)", _core.PartitionIndexingMode.PerLayer, 0.50, 0.0, 0.30, False),
+    ijl_polish_specs = [
+        ("multilayer_IJL", "M4.1", "Multilayer Shared DC-SBM", _core.PartitionIndexingMode.Shared, 0.0, 0.0, 0.15, False),
+        ("multilayer_IJL", "M4.2", "Multilayer Independent DC-SBM", _core.PartitionIndexingMode.PerLayer, 0.0, 0.0, 0.15, False),
+        ("multilayer_IJL", "M4.3_c0.25", "Multilayer CPP DC-SBM (c_L = 0.25)", _core.PartitionIndexingMode.PerLayer, 0.25, 0.0, 0.15, False),
+        ("multilayer_IJL", "M4.3_c0.5", "Multilayer CPP DC-SBM (c_L = 0.50)", _core.PartitionIndexingMode.PerLayer, 0.50, 0.0, 0.15, False),
+        ("multilayer_IJL", "M4.3_c1.0", "Multilayer CPP DC-SBM (c_L = 1.00)", _core.PartitionIndexingMode.PerLayer, 1.00, 0.0, 0.15, False),
+        ("multilayer_IJL", "M4.3_c2.0", "Multilayer CPP DC-SBM (c_L = 2.00)", _core.PartitionIndexingMode.PerLayer, 2.00, 0.0, 0.15, False),
     ]
 
-    ijl_tasks = []
-    for idx, (grp, m_key, m_label, mode, c_L, c_T, gam, pld) in enumerate(ijl_specs):
-        if m_key in results_bundle[grp]:
-            continue
-        ijl_tasks.append({
-            "group": grp,
-            "m_key": m_key,
-            "m_label": m_label,
-            "mode": mode,
-            "c_L": c_L,
-            "c_T": c_T,
-            "gamma": gam,
-            "per_layer_degrees": pld,
-            "mu_A": mu_A_ijl,
-            "sigma_A": sigma_A_val,
-            "initial_r": init_r_ijl,
-            "Y_3d": Y_IJL,
-            "Y_4d": Y_IJL_4d,
-            "z_ch3_ref": z_ch3_ref,
-            "n_samples": 500,
-            "burn_in": 2500,
-            "thin": 8,
-            "n_pt_chains": 10,
-            "beta_min": 0.08,
-            "use_pt": True,
-            "store_full_psm": True,
-            "seed": 1100 + idx * 71,
-        })
+    if RERUN_MODE == "WARM_POLISH_ALL":
+        print("\n[2/5] Running Warm-Start Stationary Polish on Y^{I,J,L} (Single Chain, No PT spikes)...")
+        for idx, (grp, m_key, m_label, mode, c_L, c_T, gam, pld) in enumerate(ijl_polish_specs):
+            src = prev_ijl[m_key]
+            z_src = np.asarray(src["z_vi_m"], dtype=np.int32)
+            # Mediana evita el sesgo de los picos transitorios del PT anterior
+            r_src = float(np.median(src["traces_summary"]["r_trace"]))
+            task = {
+                "group": grp,
+                "m_key": m_key,
+                "m_label": m_label,
+                "mode": mode,
+                "c_L": c_L,
+                "c_T": c_T,
+                "gamma": gam,
+                "per_layer_degrees": pld,
+                "mu_A": mu_A_ijl,
+                "sigma_A": sigma_A_val,
+                "initial_r": r_src,
+                "Y_3d": Y_IJL,
+                "Y_4d": Y_IJL_4d,
+                "z_ch3_ref": z_ch3_ref,
+                "init_shared": z_src[0].tolist(),
+                "init_parts": [z_src[l].tolist() for l in range(L)],
+                "n_samples": 500,
+                "burn_in": 1500,
+                "thin": 8,
+                "m_aux": 3,
+                "n_rgsm_scans": 6,
+                "use_pt": False,
+                "store_full_psm": True,
+                "seed": 3100 + idx * 71,
+            }
+            _, _, res = _fit_icews_task_worker(task)
+            results_bundle[grp][m_key] = res
+            save_checkpoint(OUT_PKL, results_bundle)
+            mean_ari_ch3 = float(np.mean(res["ari_vs_ch3"]))
+            print(
+                f"  [POLISHED {res['elapsed_sec']:5.1f}s] {m_key:12s} -> "
+                f"Mean K={res['K_mean']:.2f} | r={res['r_mean']:.3f} | "
+                f"WAIC={res['waic']:.1f} | ARI_vs_Ch3={mean_ari_ch3:.3f} | "
+                f"ESS(r/LL/LP)={res['ess']['r']:.0f}/{res['ess']['log_lik']:.0f}/{res['ess']['log_posterior']:.0f}",
+                flush=True,
+            )
 
-    if ijl_tasks:
-        print(f"\n[2/5] Running {len(ijl_tasks)} Multilayer/Ablation models on Y^{{I,J,L}} via PARALLEL TEMPERING (C=10, n_samples=500, burn_in=2500, thin=8)...")
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [executor.submit(_fit_icews_task_worker, t) for t in ijl_tasks]
-            for fut in as_completed(futures):
-                grp, m_key, res = fut.result()
-                results_bundle[grp][m_key] = res
-                save_checkpoint(OUT_PKL, results_bundle)
-                mean_ari_ch3 = float(np.mean(res["ari_vs_ch3"]))
-                swap_mean = float(np.mean(res["pt_meta"]["swap_rates"])) if res.get("pt_meta") else 0.0
-                print(
-                    f"  [DONE-PT {res['elapsed_sec']:5.1f}s] {m_key:18s} -> "
-                    f"Mean K={res['K_mean']:.2f} | r={res['r_mean']:.3f} | "
-                    f"WAIC={res['waic']:.1f} | ARI_vs_Ch3={mean_ari_ch3:.3f} | "
-                    f"SwapAcc={swap_mean:.2f} | "
-                    f"ESS(r/LL/LP)={res['ess']['r']:.0f}/{res['ess']['log_lik']:.0f}/{res['ess']['log_posterior']:.0f}",
-                    flush=True,
-                )
-    else:
-        print("\n[2/5] All 10 Multilayer & Ablation PT models already completed in checkpoint. Skipping.")
+        # ----------------------------------------------------------------------
+        # STEP 3: Warm Continuation on Y^{I,J,T} (M4.5 - M4.6_c4.0; M4.4 preserved)
+        # ----------------------------------------------------------------------
+        Y_IJT_4d = np.ascontiguousarray(Y_IJT[:, :, None, :])
+        prev_ijt = results_bundle["dynamic_IJT"]
 
-    # --------------------------------------------------------------------------
-    # STEP 3: Longitudinal Suite (M4.4 - M4.6) on Y^{I,J,T} (High-ESS Config)
-    # --------------------------------------------------------------------------
-    Y_IJT_4d = np.ascontiguousarray(Y_IJT[:, :, None, :])
-    init_ijt_shared = louvain_init_shared(Y_IJT, resolution=0.75, seed=202)
-    init_ijt_parts = louvain_init_3d(Y_IJT, resolution=0.85, seed=202)
+        ijt_continue_specs = [
+            ("dynamic_IJT", "M4.5", "Dynamic Independent DC-SBM", _core.PartitionIndexingMode.PerTime, 0.0, 0.0, 0.15, "M4.5"),
+            ("dynamic_IJT", "M4.6_c0.5", "Dynamic Markov-CPP DC-SBM (c_T = 0.5)", _core.PartitionIndexingMode.PerTime, 0.0, 0.5, 0.15, "M4.6_c0.5"),
+            ("dynamic_IJT", "M4.6_c1.0", "Dynamic Markov-CPP DC-SBM (c_T = 1.0)", _core.PartitionIndexingMode.PerTime, 0.0, 1.0, 0.15, "M4.6_c1.0"),
+            ("dynamic_IJT", "M4.6_c2.0", "Dynamic Markov-CPP DC-SBM (c_T = 2.0)", _core.PartitionIndexingMode.PerTime, 0.0, 2.0, 0.15, "M4.6_c2.0"),
+            ("dynamic_IJT", "M4.6_c4.0", "Dynamic Markov-CPP DC-SBM (c_T = 4.0)", _core.PartitionIndexingMode.PerTime, 0.0, 4.0, 0.15, "M4.6_c2.0"),
+        ]
 
-    ijt_specs = [
-        ("dynamic_IJT", "M4.4", "Dynamic Static-Pi DC-SBM", _core.PartitionIndexingMode.Shared, 0.0, 0.0, 0.15, False),
-        ("dynamic_IJT", "M4.5", "Dynamic Independent DC-SBM", _core.PartitionIndexingMode.PerTime, 0.0, 0.0, 0.15, False),
-        ("dynamic_IJT", "M4.6_c0.5", "Dynamic Markov-CPP DC-SBM (c_T = 0.5)", _core.PartitionIndexingMode.PerTime, 0.0, 0.5, 0.15, False),
-        ("dynamic_IJT", "M4.6_c1.0", "Dynamic Markov-CPP DC-SBM (c_T = 1.0)", _core.PartitionIndexingMode.PerTime, 0.0, 1.0, 0.15, False),
-        ("dynamic_IJT", "M4.6_c2.0", "Dynamic Markov-CPP DC-SBM (c_T = 2.0)", _core.PartitionIndexingMode.PerTime, 0.0, 2.0, 0.15, False),
-        ("dynamic_IJT", "M4.6_c4.0", "Dynamic Markov-CPP DC-SBM (c_T = 4.0)", _core.PartitionIndexingMode.PerTime, 0.0, 4.0, 0.15, False),
-    ]
-
-    ijt_tasks = []
-    for idx, (grp, m_key, m_label, mode, c_L, c_T, gam, pld) in enumerate(ijt_specs):
-        if m_key in results_bundle[grp]:
-            continue
-        is_shared = mode == _core.PartitionIndexingMode.Shared
-        ijt_tasks.append({
-            "group": grp,
-            "m_key": m_key,
-            "m_label": m_label,
-            "mode": mode,
-            "c_L": c_L,
-            "c_T": c_T,
-            "gamma": gam,
-            "per_layer_degrees": pld,
-            "mu_A": mu_A_ijt,
-            "sigma_A": sigma_A_val,
-            "initial_r": init_r_ijt,
-            "Y_3d": Y_IJT,
-            "Y_4d": Y_IJT_4d,
-            "z_ch3_ref": z_ch3_ref,
-            "init_shared": init_ijt_shared,
-            "init_parts": init_ijt_parts,
-            "n_samples": 300 if is_shared else 400,
-            "burn_in": 1000 if is_shared else 2500,
-            "thin": 8 if is_shared else 14,
-            "m_aux": 3,
-            "n_rgsm_scans": 4,
-            "use_pt": False,
-            "store_full_psm": False,
-            "seed": 2200 + idx * 79,
-        })
-
-    if ijt_tasks:
-        print(f"\n[3/5] Running {len(ijt_tasks)} Dynamic models on Y^{{I,J,T}} (High-ESS: burn_in=2500, n_samples=400, thin=14, 4 RGSM scans)...")
-        for t in ijt_tasks:
-            print(f"  -> Starting {t['m_key']}...", flush=True)
-            grp, m_key, res = _fit_icews_task_worker(t)
+        print("\n[3/5] Warm-Continuing 5 Dynamic models on Y^{I,J,T} from saved states (keeping M4.4)...")
+        for idx, (grp, m_key, m_label, mode, c_L, c_T, gam, src_key) in enumerate(ijt_continue_specs):
+            src = prev_ijt[src_key]
+            z_src = np.asarray(src["z_vi_m"], dtype=np.int32)
+            r_src = float(src["traces_summary"]["r_trace"][-1])
+            print(f"  -> Continuing {m_key} from {src_key} (r_init={r_src:.4f})...", flush=True)
+            task = {
+                "group": grp,
+                "m_key": m_key,
+                "m_label": m_label,
+                "mode": mode,
+                "c_L": c_L,
+                "c_T": c_T,
+                "gamma": gam,
+                "per_layer_degrees": False,
+                "mu_A": mu_A_ijt,
+                "sigma_A": sigma_A_val,
+                "initial_r": r_src,
+                "Y_3d": Y_IJT,
+                "Y_4d": Y_IJT_4d,
+                "z_ch3_ref": z_ch3_ref,
+                "init_shared": z_src[0].tolist(),
+                "init_parts": [z_src[t].tolist() for t in range(T)],
+                "n_samples": 400,
+                "burn_in": 1500,
+                "thin": 10,
+                "m_aux": 3,
+                "n_rgsm_scans": 2,
+                "use_pt": False,
+                "store_full_psm": False,
+                "seed": 4200 + idx * 79,
+            }
+            _, _, res = _fit_icews_task_worker(task)
             results_bundle[grp][m_key] = res
             save_checkpoint(OUT_PKL, results_bundle)
             mean_vi_step = float(np.mean(res["vi_consec"])) if res["vi_consec"].size > 0 else 0.0
@@ -1594,8 +1526,6 @@ if __name__ == "__main__":
                 f"ESS(r/LL/LP)={res['ess']['r']:.0f}/{res['ess']['log_lik']:.0f}/{res['ess']['log_posterior']:.0f}",
                 flush=True,
             )
-    else:
-        print("\n[3/5] All Dynamic models already completed in checkpoint. Skipping.")
 
     # --------------------------------------------------------------------------
     # STEP 4: 5-Fold Dyad Holdout Cross-Validation on Y^{I,J,L} (PT-MCMC)
