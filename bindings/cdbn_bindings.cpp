@@ -159,7 +159,8 @@ PYBIND11_MODULE(_core, m) {
         .def(py::init<>())
         .def_readwrite("m_aux", &cdbn::inference::PartitionMoveConfig::m_aux)
         .def_readwrite("n_rgsm_scans", &cdbn::inference::PartitionMoveConfig::n_rgsm_scans)
-        .def_readwrite("do_split_merge", &cdbn::inference::PartitionMoveConfig::do_split_merge);
+        .def_readwrite("do_split_merge", &cdbn::inference::PartitionMoveConfig::do_split_merge)
+        .def_readwrite("fix_partitions", &cdbn::inference::PartitionMoveConfig::fix_partitions);
 
     py::class_<cdbn::inference::StaticDCSBMTrace>(m, "StaticDCSBMTrace")
         .def_property_readonly("partitions", [](const cdbn::inference::StaticDCSBMTrace& tr) {
@@ -362,6 +363,15 @@ PYBIND11_MODULE(_core, m) {
             }
             return out;
         })
+        .def_property_readonly("mu0", [](const cdbn::inference::GridDCSBMTrace& tr) {
+            return py::array_t<double>(tr.mu0_trace.size(), tr.mu0_trace.data());
+        })
+        .def_property_readonly("alpha", [](const cdbn::inference::GridDCSBMTrace& tr) {
+            return vec_to_2d_numpy(tr.alpha_trace);
+        })
+        .def_property_readonly("delta", [](const cdbn::inference::GridDCSBMTrace& tr) {
+            return vec_to_2d_numpy(tr.delta_trace);
+        })
         .def_property_readonly("a_out", [](const cdbn::inference::GridDCSBMTrace& tr) {
             return vec_to_2d_numpy(tr.a_out_trace);
         })
@@ -391,14 +401,17 @@ PYBIND11_MODULE(_core, m) {
                          double a_r, double b_r, double initial_r,
                          int t_start,
                          cdbn::inference::PartitionMoveConfig move_cfg,
-                         std::uint64_t seed) {
+                         std::uint64_t seed,
+                         double m0, double sigma_mu0,
+                         double sigma_alpha, double sigma_delta) {
                  if (t_start != 0) {
                      throw std::invalid_argument("GridDCSBMSampler requires t_start == 0");
                  }
                  cdbn::data::NetworkTensor tensor = tensor_from_4d_numpy(Y_arr);
                  return new cdbn::inference::GridDCSBMSampler(
                      tensor, mode, gamma, c_L, c_T, per_layer_degrees, sigma_a,
-                     mu_A, sigma_A, a_r, b_r, initial_r, move_cfg, seed);
+                     mu_A, sigma_A, a_r, b_r, initial_r, move_cfg, seed,
+                     m0, sigma_mu0, sigma_alpha, sigma_delta);
              }),
              py::arg("Y"),
              py::arg("mode") = cdbn::predictors::PartitionIndexingMode::PerTime,
@@ -414,7 +427,11 @@ PYBIND11_MODULE(_core, m) {
              py::arg("initial_r") = 1.0,
              py::arg("t_start") = 0,
              py::arg("move_cfg") = cdbn::inference::PartitionMoveConfig{},
-             py::arg("seed") = 42)
+             py::arg("seed") = 42,
+             py::arg("m0") = 0.0,
+             py::arg("sigma_mu0") = 5.0,
+             py::arg("sigma_alpha") = 1.0,
+             py::arg("sigma_delta") = 1.0)
         .def_property_readonly("psi_L", &cdbn::inference::GridDCSBMSampler::psi_L)
         .def_property_readonly("psi_T", &cdbn::inference::GridDCSBMSampler::psi_T)
         .def_property_readonly("num_partitions", &cdbn::inference::GridDCSBMSampler::num_partitions)
@@ -433,6 +450,9 @@ PYBIND11_MODULE(_core, m) {
                  }
              },
              py::arg("assignments"))
+        .def("step_continuous_only",
+             &cdbn::inference::GridDCSBMSampler::step_continuous_only,
+             py::call_guard<py::gil_scoped_release>())
         .def("step", &cdbn::inference::GridDCSBMSampler::step,
              py::call_guard<py::gil_scoped_release>())
         .def("run", &cdbn::inference::GridDCSBMSampler::run,

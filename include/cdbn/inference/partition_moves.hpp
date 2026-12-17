@@ -35,6 +35,7 @@ struct PartitionMoveConfig {
     int m_aux = 3;
     int n_rgsm_scans = 5;
     bool do_split_merge = true;
+    bool fix_partitions = false;
 };
 
 /**
@@ -1160,11 +1161,13 @@ public:
 
     bool step() {
         step_pg_and_linear_params();
-        neal8_sweep(Y_, pi_, blocks_, state_, move_cfg_.m_aux, rng_, nullptr, &intercept_);
         bool accepted = false;
-        if (move_cfg_.do_split_merge) {
-            accepted = rgsm_split_merge_move(
-                Y_, pi_, blocks_, state_, move_cfg_.n_rgsm_scans, rng_, nullptr, &intercept_);
+        if (!move_cfg_.fix_partitions) {
+            neal8_sweep(Y_, pi_, blocks_, state_, move_cfg_.m_aux, rng_, nullptr, &intercept_);
+            if (move_cfg_.do_split_merge) {
+                accepted = rgsm_split_merge_move(
+                    Y_, pi_, blocks_, state_, move_cfg_.n_rgsm_scans, rng_, nullptr, &intercept_);
+            }
         }
         rebuild_predictor();
         state_.sample_crt_and_dispersion(Y_, rng_);
@@ -1188,7 +1191,7 @@ public:
             if (step()) {
                 ++trace.rgsm_accepted;
             }
-            if (move_cfg_.do_split_merge) {
+            if (!move_cfg_.fix_partitions && move_cfg_.do_split_merge) {
                 ++trace.rgsm_attempted;
             }
         }
@@ -1207,7 +1210,7 @@ public:
             if (step()) {
                 ++trace.rgsm_accepted;
             }
-            if (move_cfg_.do_split_merge) {
+            if (!move_cfg_.fix_partitions && move_cfg_.do_split_merge) {
                 ++trace.rgsm_attempted;
             }
 

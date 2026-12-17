@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -213,6 +214,77 @@ public:
         const double post_rate = b_r_ + beta_ * total_log1pexp;
         std::gamma_distribution<double> gamma_post(post_shape, 1.0 / post_rate);
         r_ = std::max(1e-8, gamma_post(rng));
+    }
+
+    /**
+     * @brief Collapsed multi-step Metropolis-Hastings update on log(r) marginalizing
+     * out CRT latent counts l_{i,j,l,t} analytically (Eq. 3.7). Automatically scales
+     * proposal step size with active tensor size N*(N-1)*L*T_eff and runs multiple
+     * sub-steps so r mixes rapidly even on large tensors without a free global intercept.
+     */
+    template <typename RNG>
+    bool sample_r_marginal_mh(const data::NetworkTensor& Y,
+                              RNG& rng,
+                              double prop_sd = 0.25,
+                              int n_substeps = 5) {
+        validate_tensor_dims(Y);
+        const int T_eff = T_ - t_start_;
+        const std::size_t total_cells = static_cast<std::size_t>(N_) * N_ * L_ * T_eff;
+        const double active_dyads = static_cast<double>(N_) * (N_ - 1) * L_ * T_eff;
+        const double scaled_sd = std::min(prop_sd, 3.0 / std::sqrt(std::max(1.0, active_dyads)));
+
+        std::uniform_real_distribution<double> unif(0.0, 1.0);
+        bool any_accepted = false;
+
+        for (int sub = 0; sub < n_substeps; ++sub) {
+            const double step_sd = (sub % 2 == 0) ? scaled_sd : (2.5 * scaled_sd);
+            std::normal_distribution<double> norm(0.0, step_sd);
+
+            const double log_r_curr = std::log(r_);
+            const double log_r_prop = log_r_curr + norm(rng);
+            const double r_prop = std::exp(log_r_prop);
+            if (!std::isfinite(r_prop) || r_prop <= 1e-8) {
+                continue;
+            }
+
+            const double lgamma_r_curr = std::lgamma(r_);
+            const double lgamma_r_prop = std::lgamma(r_prop);
+            double ll_diff = 0.0;
+
+#pragma omp parallel for schedule(static) reduction(+ : ll_diff) if (total_cells > 4096)
+            for (int i = 0; i < N_; ++i) {
+                double local_diff = 0.0;
+                for (int j = 0; j < N_; ++j) {
+                    if (i == j) {
+                        continue;
+                    }
+                    for (int l = 0; l < L_; ++l) {
+                        std::size_t idx = index(i, j, l, t_start_);
+                        for (int t = t_start_; t < T_; ++t, ++idx) {
+                            const double y_val = static_cast<double>(Y(i, j, l, t));
+                            const double log1pe = math::log1pexp(H_[idx]);
+                            const double ll_prop = std::lgamma(y_val + r_prop) - lgamma_r_prop
+                                                   - (y_val + r_prop) * log1pe;
+                            const double ll_curr = std::lgamma(y_val + r_) - lgamma_r_curr
+                                                   - (y_val + r_) * log1pe;
+                            local_diff += (ll_prop - ll_curr);
+                        }
+                    }
+                }
+                ll_diff += local_diff;
+            }
+
+            // Gamma(a_r, b_r) prior on r with Jacobian |dr / d(log r)| = r -> log p(log r) = a_r * log(r) - b_r * r
+            const double log_prior_diff =
+                a_r_ * (log_r_prop - log_r_curr) - b_r_ * (r_prop - r_);
+
+            const double log_alpha = beta_ * ll_diff + log_prior_diff;
+            if (std::log(std::max(1e-300, unif(rng))) < log_alpha) {
+                r_ = r_prop;
+                any_accepted = true;
+            }
+        }
+        return any_accepted;
     }
 
     /**
