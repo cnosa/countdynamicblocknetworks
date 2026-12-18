@@ -24,6 +24,7 @@
 #include "cdbn/predictors/degree_effect.hpp"
 #include "cdbn/predictors/intercept_effect.hpp"
 #include "cdbn/predictors/joint_structural_updater.hpp"
+    
 
 namespace cdbn::inference {
 
@@ -34,6 +35,7 @@ using SplitMergePenaltyDiffFn =
 struct PartitionMoveConfig {
     int m_aux = 3;
     int n_rgsm_scans = 5;
+    int n_cont_substeps = 5;
     bool do_split_merge = true;
     bool fix_partitions = false;
 };
@@ -1154,9 +1156,13 @@ public:
     }
 
     void step_continuous_only() {
-        step_pg_and_linear_params();
-        rebuild_predictor();
-        state_.sample_crt_and_dispersion(Y_, rng_);
+        const int n_sub = std::max(1, move_cfg_.n_cont_substeps);
+        for (int s = 0; s < n_sub; ++s) {
+            step_pg_and_linear_params();
+            rebuild_predictor();
+            state_.sample_crt_and_dispersion(Y_, rng_);
+            state_.sample_r_marginal_mh(Y_, rng_, 0.25);
+        }
     }
 
     bool step() {
@@ -1169,8 +1175,15 @@ public:
                     Y_, pi_, blocks_, state_, move_cfg_.n_rgsm_scans, rng_, nullptr, &intercept_);
             }
         }
-        rebuild_predictor();
-        state_.sample_crt_and_dispersion(Y_, rng_);
+        const int n_sub = std::max(1, move_cfg_.n_cont_substeps);
+        for (int s = 0; s < n_sub; ++s) {
+            if (s > 0) {
+                step_pg_and_linear_params();
+            }
+            rebuild_predictor();
+            state_.sample_crt_and_dispersion(Y_, rng_);
+            state_.sample_r_marginal_mh(Y_, rng_, 0.25);
+        }
         return accepted;
     }
 

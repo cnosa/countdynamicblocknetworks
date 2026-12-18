@@ -14,6 +14,7 @@
 #include "cdbn/distributions/crt.hpp"
 #include "cdbn/distributions/polya_gamma.hpp"
 #include "cdbn/inference/grid_sbm_sampler.hpp"
+#include "cdbn/inference/model_evaluator.hpp"
 #include "cdbn/inference/partition_moves.hpp"
 #include "cdbn/inference/tensor_regression_sampler.hpp"
 #include "cdbn/partitions/gnedin_partition.hpp"
@@ -127,6 +128,22 @@ PYBIND11_MODULE(_core, m) {
           py::arg("N"), py::arg("c_T"),
           "Calibrate temporal CPP coupling strength psi_T via Eq. (2.17).");
 
+    m.def("compute_ess", &cdbn::inference::StreamingModelEvaluator::compute_ess,
+          py::arg("x"),
+          "Compute autocorrelation-based Effective Sample Size (Geyer's initial positive sequence).");
+
+    // --- Model Evaluation Summary (Chapter 5) ---
+    py::class_<cdbn::inference::ModelEvaluationSummary>(m, "ModelEvaluationSummary")
+        .def_readonly("lppd", &cdbn::inference::ModelEvaluationSummary::lppd)
+        .def_readonly("p_waic", &cdbn::inference::ModelEvaluationSummary::p_waic)
+        .def_readonly("waic", &cdbn::inference::ModelEvaluationSummary::waic)
+        .def_readonly("test_lpd", &cdbn::inference::ModelEvaluationSummary::test_lpd)
+        .def_readonly("test_rmse", &cdbn::inference::ModelEvaluationSummary::test_rmse)
+        .def_readonly("test_mae", &cdbn::inference::ModelEvaluationSummary::test_mae)
+        .def_readonly("n_obs", &cdbn::inference::ModelEvaluationSummary::n_obs)
+        .def_readonly("n_test", &cdbn::inference::ModelEvaluationSummary::n_test)
+        .def_readonly("n_samples", &cdbn::inference::ModelEvaluationSummary::n_samples);
+
     // --- 4D Relational Count Tensor (Chapters 2-5) ---
     py::class_<cdbn::data::NetworkTensor>(m, "NetworkTensor")
         .def(py::init([](py::array_t<int64_t, py::array::c_style | py::array::forcecast> arr) {
@@ -159,6 +176,7 @@ PYBIND11_MODULE(_core, m) {
         .def(py::init<>())
         .def_readwrite("m_aux", &cdbn::inference::PartitionMoveConfig::m_aux)
         .def_readwrite("n_rgsm_scans", &cdbn::inference::PartitionMoveConfig::n_rgsm_scans)
+        .def_readwrite("n_cont_substeps", &cdbn::inference::PartitionMoveConfig::n_cont_substeps)
         .def_readwrite("do_split_merge", &cdbn::inference::PartitionMoveConfig::do_split_merge)
         .def_readwrite("fix_partitions", &cdbn::inference::PartitionMoveConfig::fix_partitions);
 
@@ -471,8 +489,10 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("use_mltr", &cdbn::inference::TensorRegressionConfig::use_mltr)
         .def_readwrite("use_block_mltr", &cdbn::inference::TensorRegressionConfig::use_block_mltr)
         .def_readwrite("use_array_normal", &cdbn::inference::TensorRegressionConfig::use_array_normal)
+        .def_readwrite("partition_mode", &cdbn::inference::TensorRegressionConfig::partition_mode)
         .def_readwrite("t_start", &cdbn::inference::TensorRegressionConfig::t_start)
         .def_readwrite("gamma", &cdbn::inference::TensorRegressionConfig::gamma)
+        .def_readwrite("c_L", &cdbn::inference::TensorRegressionConfig::c_L)
         .def_readwrite("c_T", &cdbn::inference::TensorRegressionConfig::c_T)
         .def_readwrite("sigma_a", &cdbn::inference::TensorRegressionConfig::sigma_a)
         .def_readwrite("mu_A", &cdbn::inference::TensorRegressionConfig::mu_A)
@@ -501,12 +521,14 @@ PYBIND11_MODULE(_core, m) {
     py::class_<cdbn::inference::TensorRegressionTrace>(m, "TensorRegressionTrace")
         .def_property_readonly("partitions", [](const cdbn::inference::TensorRegressionTrace& tr) {
             const py::ssize_t S = static_cast<py::ssize_t>(tr.partitions.size());
-            py::array_t<int> out({S, static_cast<py::ssize_t>(tr.T), static_cast<py::ssize_t>(tr.N)});
+            const py::ssize_t P = S > 0 ? static_cast<py::ssize_t>(tr.partitions[0].size()) : 0;
+            const py::ssize_t N = (S > 0 && P > 0) ? static_cast<py::ssize_t>(tr.partitions[0][0].size()) : 0;
+            py::array_t<int> out({S, P, N});
             auto buf = out.mutable_unchecked<3>();
             for (py::ssize_t s = 0; s < S; ++s) {
-                for (py::ssize_t t = 0; t < tr.T; ++t) {
-                    for (py::ssize_t i = 0; i < tr.N; ++i) {
-                        buf(s, t, i) = tr.partitions[s][t][i];
+                for (py::ssize_t p = 0; p < P; ++p) {
+                    for (py::ssize_t i = 0; i < N; ++i) {
+                        buf(s, p, i) = tr.partitions[s][p][i];
                     }
                 }
             }
@@ -514,11 +536,12 @@ PYBIND11_MODULE(_core, m) {
         })
         .def_property_readonly("K", [](const cdbn::inference::TensorRegressionTrace& tr) {
             const py::ssize_t S = static_cast<py::ssize_t>(tr.K.size());
-            py::array_t<int> out({S, static_cast<py::ssize_t>(tr.T)});
+            const py::ssize_t P = S > 0 ? static_cast<py::ssize_t>(tr.K[0].size()) : 0;
+            py::array_t<int> out({S, P});
             auto buf = out.mutable_unchecked<2>();
             for (py::ssize_t s = 0; s < S; ++s) {
-                for (py::ssize_t t = 0; t < tr.T; ++t) {
-                    buf(s, t) = tr.K[s][t];
+                for (py::ssize_t p = 0; p < P; ++p) {
+                    buf(s, p) = tr.K[s][p];
                 }
             }
             return out;
@@ -631,7 +654,13 @@ PYBIND11_MODULE(_core, m) {
             return py::array_t<double>(tr.log_likelihood.size(), tr.log_likelihood.data());
         })
         .def_readonly("rgsm_acceptance_rate",
-                      &cdbn::inference::TensorRegressionTrace::rgsm_acceptance_rate);
+                      &cdbn::inference::TensorRegressionTrace::rgsm_acceptance_rate)
+        .def_readonly("eval", &cdbn::inference::TensorRegressionTrace::eval)
+        .def_property_readonly("psm", [](const cdbn::inference::TensorRegressionTrace& tr) {
+            return vec_to_3d_numpy(tr.psm, tr.N, tr.N);
+        })
+        .def_readonly("r_ess", &cdbn::inference::TensorRegressionTrace::r_ess)
+        .def_readonly("mu0_ess", &cdbn::inference::TensorRegressionTrace::mu0_ess);
 
     py::class_<cdbn::inference::TensorRegressionSampler>(m, "TensorRegressionSampler")
         .def(py::init([](py::array_t<int64_t, py::array::c_style | py::array::forcecast> Y_arr,
@@ -663,6 +692,10 @@ PYBIND11_MODULE(_core, m) {
              py::arg("config") = cdbn::inference::TensorRegressionConfig{},
              py::arg("seed") = 42,
              py::arg("X") = py::none())
+        .def_property_readonly("psi_L", &cdbn::inference::TensorRegressionSampler::psi_L)
+        .def_property_readonly("psi_T", &cdbn::inference::TensorRegressionSampler::psi_T)
+        .def_property_readonly("num_partitions",
+                               &cdbn::inference::TensorRegressionSampler::num_partitions)
         .def("set_initial_partitions",
              &cdbn::inference::TensorRegressionSampler::set_initial_partitions)
         .def("step_continuous_only",
@@ -670,7 +703,23 @@ PYBIND11_MODULE(_core, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("step", &cdbn::inference::TensorRegressionSampler::step,
              py::call_guard<py::gil_scoped_release>())
-        .def("run", &cdbn::inference::TensorRegressionSampler::run,
-             py::arg("n_samples"), py::arg("burn_in") = 500, py::arg("thin") = 1,
-             py::call_guard<py::gil_scoped_release>());
+        .def("run",
+             [](cdbn::inference::TensorRegressionSampler& self,
+                int n_samples,
+                int burn_in,
+                int thin,
+                py::object test_mask_obj) {
+                 std::vector<std::uint8_t> mask;
+                 if (!test_mask_obj.is_none()) {
+                     auto mask_arr = test_mask_obj.cast<
+                         py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>>();
+                     mask.assign(mask_arr.data(), mask_arr.data() + mask_arr.size());
+                 }
+                 py::gil_scoped_release release;
+                 return self.run(n_samples, burn_in, thin, std::move(mask));
+             },
+             py::arg("n_samples"),
+             py::arg("burn_in") = 500,
+             py::arg("thin") = 1,
+             py::arg("test_mask") = py::none());
 }

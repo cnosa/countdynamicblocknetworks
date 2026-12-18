@@ -14,6 +14,7 @@
 #include "cdbn/data/network_tensor.hpp"
 #include "cdbn/inference/augmentation.hpp"
 #include "cdbn/inference/grid_sbm_sampler.hpp"
+#include "cdbn/inference/model_evaluator.hpp"
 #include "cdbn/inference/partition_moves.hpp"
 #include "cdbn/partitions/gnedin_partition.hpp"
 #include "cdbn/predictors/array_normal_shock.hpp"
@@ -26,25 +27,35 @@
 namespace cdbn::inference {
 
 /**
- * @brief Configuration covering all Chapter 5 tensor regression and community architectures:
- *  - Sec. 5.1a (Pure NB-MLTR): use_mltr=true, all others false
- *  - Sec. 5.1b (NB-MLTR + intercept): use_intercept=true, use_mltr=true
- *  - Sec. 5.2.1 (Dynamic block intercept + node-level MLTR): use_blocks=true, use_mltr=true
- *  - Sec. 5.2.2 (Homogeneous intercept + Block-MLTR): use_intercept=true, use_block_mltr=true
- *  - Sec. 5.2.3 (Joint dynamic block intercept + Block-MLTR): use_blocks=true, use_block_mltr=true
- *  - Sec. 5.4 Eq. (5.2) (Unified NB-DC-SBM-MLTR + Array-Normal): use_degrees=true, use_blocks=true,
- *    use_mltr=true, use_array_normal=true
+ * @brief Configuration covering all Chapter 5 models (Table tab:all_models_summary):
+ *  - M5.1 (NB-DC-MLTR baseline):
+ *      use_intercept=true, use_degrees=true, use_blocks=false, use_mltr=true
+ *  - M5.2 (Multilayer 4D CPP DC-SBM):
+ *      use_intercept=true, use_degrees=true, use_blocks=true, use_mltr=false,
+ *      partition_mode=PartitionIndexingMode::PerLayer, c_L > 0
+ *  - M5.3 (Dynamic 4D Markov-CPP DC-SBM):
+ *      use_intercept=true, use_degrees=true, use_blocks=true, use_mltr=false,
+ *      partition_mode=PartitionIndexingMode::PerTime, c_T > 0
+ *  - M5.4 (Multilayer NB-DC-SBM-MLTR):
+ *      use_intercept=true, use_degrees=true, use_blocks=true, use_mltr=true,
+ *      partition_mode=PartitionIndexingMode::PerLayer, c_L > 0
+ *  - M5.5 (Dynamic NB-DC-SBM-MLTR):
+ *      use_intercept=true, use_degrees=true, use_blocks=true, use_mltr=true,
+ *      partition_mode=PartitionIndexingMode::PerTime, c_T > 0
  */
 struct TensorRegressionConfig {
     bool use_degrees = true;
-    bool use_intercept = false;
+    bool use_intercept = true;
     bool use_blocks = true;
     bool use_mltr = true;
     bool use_block_mltr = false;
-    bool use_array_normal = true;
+    bool use_array_normal = false;
+
+    predictors::PartitionIndexingMode partition_mode = predictors::PartitionIndexingMode::PerTime;
 
     int t_start = 1;
     double gamma = 0.5;
+    double c_L = 0.0;
     double c_T = 1.0;
 
     // Degree & block priors
@@ -57,7 +68,7 @@ struct TensorRegressionConfig {
     double b_r = 1.0;
     double initial_r = 1.0;
 
-    // Homogeneous intercept priors
+    // Homogeneous intercept priors (mu_{l,t} = mu_0 + alpha_l + delta_t)
     double m0 = 0.0;
     double sigma_mu0 = 5.0;
     double sigma_alpha = 1.0;
@@ -91,14 +102,14 @@ struct TensorRegressionTrace {
     int T = 0;
     int t_start = 1;
 
-    std::vector<std::vector<std::vector<int>>> partitions;  // [sample][t][i]
-    std::vector<std::vector<int>> K;                        // [sample][t]
+    std::vector<std::vector<std::vector<int>>> partitions;  // [sample][p][i]
+    std::vector<std::vector<int>> K;                        // [sample][p]
     std::vector<std::vector<double>> a_out;                 // [sample][i]
     std::vector<std::vector<double>> a_in;                  // [sample][j]
     std::vector<double> mu0;                                // [sample]
     std::vector<std::vector<double>> alpha;                 // [sample][l]
     std::vector<std::vector<double>> delta;                 // [sample][t_off]
-    std::vector<std::vector<std::vector<double>>> A;        // [sample][l*T + t][K_t * K_t]
+    std::vector<std::vector<std::vector<double>>> A;        // [sample][l*T + t][K_p * K_p]
     std::vector<std::vector<double>> B1;                    // [sample][N * N]
     std::vector<std::vector<double>> B2;                    // [sample][N * N]
     std::vector<std::vector<double>> B3;                    // [sample][L * L]
@@ -111,11 +122,17 @@ struct TensorRegressionTrace {
     std::vector<double> r;                                  // [sample]
     std::vector<double> log_likelihood;                     // [sample]
     double rgsm_acceptance_rate = 0.0;
+
+    // Streaming evaluation outputs (from model_evaluator.hpp)
+    ModelEvaluationSummary eval{};
+    std::vector<std::vector<double>> psm;                   // [p][N * N]
+    double r_ess = 0.0;
+    double mu0_ess = 0.0;
 };
 
 /**
- * @brief Block-wise Polya-Gamma & CRT Gibbs sampler for Chapter 5 models
- * (Sections 5.1, 5.2, 5.3, and 5.4), enforcing sum_{g,k} A^{(l,t)}_{g,k} = 0.
+ * @brief Block-wise Polya-Gamma & CRT Gibbs sampler for Chapter 5 models (M5.1 - M5.5),
+ * enforcing zero-sum identifiability constraints on alpha, delta, a^{out}, a^{in}, and A.
  */
 class TensorRegressionSampler {
 public:
@@ -128,8 +145,9 @@ public:
           state_(Y.N(), Y.L(), Y.T(), cfg.a_r, cfg.b_r, cfg.initial_r, cfg.t_start),
           degrees_(Y.N(), 1, cfg.sigma_a, false),
           intercept_(Y.L(), Y.T(), cfg.t_start, cfg.m0, cfg.sigma_mu0, cfg.sigma_alpha, cfg.sigma_delta),
-          grid_blocks_(Y.N(), Y.L(), Y.T(), predictors::PartitionIndexingMode::PerTime,
-                       cfg.gamma, 0.0, cfg.sigma_A, cfg.t_start),
+          grid_blocks_(Y.N(), Y.L(), Y.T(), cfg.partition_mode,
+                       cfg.gamma, cfg.mu_A, cfg.sigma_A, cfg.t_start),
+          psi_L_(partitions::calibrate_psi_layer(Y.N(), Y.L(), cfg.c_L)),
           psi_T_(partitions::calibrate_psi_time(Y.N(), cfg.c_T)),
           rng_(seed) {
         if (cfg_.use_mltr && cfg_.use_block_mltr) {
@@ -137,6 +155,9 @@ public:
         }
         if (cfg_.use_block_mltr && cfg_.t_start < 1) {
             throw std::invalid_argument("Block-MLTR lag-1 operator requires t_start >= 1");
+        }
+        if (cfg_.use_block_mltr && cfg_.partition_mode != predictors::PartitionIndexingMode::PerTime) {
+            throw std::invalid_argument("Block-MLTR requires partition_mode = PerTime");
         }
 
         std::vector<double> X_buf = std::move(custom_X);
@@ -167,6 +188,12 @@ public:
 
         if (has_dynamic_partitions()) {
             grid_blocks_.initialize_from_prior(cfg_.gamma, rng_);
+        } else {
+            // Safe trivial K = 1 initialization for M5.1 (use_blocks = false, use_block_mltr = false)
+            const std::vector<int> single_block(Y_.N(), 0);
+            for (int p = 0; p < grid_blocks_.num_partitions(); ++p) {
+                grid_blocks_.set_partition_assignments(p, single_block);
+            }
         }
         rebuild_predictor();
     }
@@ -174,90 +201,78 @@ public:
     const TensorRegressionConfig& config() const noexcept { return cfg_; }
     const AugmentationState& state() const noexcept { return state_; }
     const predictors::GridBlockEffect& grid_blocks() const noexcept { return grid_blocks_; }
+    double psi_L() const noexcept { return psi_L_; }
+    double psi_T() const noexcept { return psi_T_; }
+    int num_partitions() const noexcept { return grid_blocks_.num_partitions(); }
 
     void set_initial_partitions(const std::vector<std::vector<int>>& init_parts) {
-        if (static_cast<int>(init_parts.size()) != Y_.T()) {
-            throw std::invalid_argument("Expected T time-indexed initial partitions");
+        if (static_cast<int>(init_parts.size()) != grid_blocks_.num_partitions()) {
+            throw std::invalid_argument("Expected num_partitions() initial partitions");
         }
-        for (int t = 0; t < Y_.T(); ++t) {
-            grid_blocks_.set_partition_assignments(t, init_parts[t]);
+        for (int p = 0; p < grid_blocks_.num_partitions(); ++p) {
+            grid_blocks_.set_partition_assignments(p, init_parts[p]);
         }
         rebuild_predictor();
     }
 
     /**
-     * @brief Continuous-parameter warm-up step keeping K_t = 1 fixed.
+     * @brief Continuous-parameter warm-up step keeping partitions fixed.
      */
     void step_continuous_only() {
-        state_.sample_polya_gamma(Y_, rng_);
+        const int n_sub = std::max(1, cfg_.move_cfg.n_cont_substeps);
+        for (int s = 0; s < n_sub; ++s) {
+            state_.sample_polya_gamma(Y_, rng_);
 
-        if (cfg_.use_intercept || cfg_.use_degrees || cfg_.use_blocks) {
-            predictors::update_joint_structural_block(
-                Y_,
-                state_,
-                rng_,
-                cfg_.use_intercept ? &intercept_ : nullptr,
-                cfg_.use_degrees ? &degrees_ : nullptr,
-                nullptr,
-                nullptr,
-                cfg_.use_blocks ? &grid_blocks_ : nullptr);
-        }
+            if (cfg_.use_intercept || cfg_.use_degrees || cfg_.use_blocks) {
+                predictors::update_joint_structural_block(
+                    Y_,
+                    state_,
+                    rng_,
+                    cfg_.use_intercept ? &intercept_ : nullptr,
+                    cfg_.use_degrees ? &degrees_ : nullptr,
+                    nullptr,
+                    nullptr,
+                    cfg_.use_blocks ? &grid_blocks_ : nullptr);
+            }
 
-        if (mltr_) {
-            mltr_->update(Y_, state_, rng_);
-        }
-        if (block_mltr_) {
-            block_mltr_->update(Y_, collect_time_partitions(), state_, rng_);
-        }
-        if (shock_) {
-            shock_->update(Y_, state_, rng_);
-        }
-
-        state_.sample_crt_and_dispersion(Y_, rng_);
-    }
-
-    /**
-     * @brief One full block-wise Polya-Gamma + CRT + causal CPP Gibbs sweep.
-     */
-    void step() {
-        state_.sample_polya_gamma(Y_, rng_);
-
-        if (cfg_.use_intercept || cfg_.use_degrees || cfg_.use_blocks) {
-            predictors::update_joint_structural_block(
-                Y_,
-                state_,
-                rng_,
-                cfg_.use_intercept ? &intercept_ : nullptr,
-                cfg_.use_degrees ? &degrees_ : nullptr,
-                nullptr,
-                nullptr,
-                cfg_.use_blocks ? &grid_blocks_ : nullptr);
-        }
-
-        if (mltr_) {
-            mltr_->update(Y_, state_, rng_);
-        }
-        if (block_mltr_) {
-            block_mltr_->update(Y_, collect_time_partitions(), state_, rng_);
-        }
-        if (shock_) {
-            shock_->update(Y_, state_, rng_);
-        }
-
-        if (cfg_.use_blocks) {
-            update_causal_time_partitions_with_blocks();
+            if (mltr_) {
+                mltr_->update(Y_, state_, rng_);
+            }
             if (block_mltr_) {
                 block_mltr_->update(Y_, collect_time_partitions(), state_, rng_);
             }
-        } else if (cfg_.use_block_mltr) {
-            update_causal_time_partitions_block_mltr_only();
-            block_mltr_->update(Y_, collect_time_partitions(), state_, rng_);
-        }
+            if (shock_) {
+                shock_->update(Y_, state_, rng_);
+            }
 
-        state_.sample_crt_and_dispersion(Y_, rng_);
+            state_.sample_crt_and_dispersion(Y_, rng_);
+            state_.sample_r_marginal_mh(Y_, rng_, 0.25);
+        }
     }
 
-    TensorRegressionTrace run(int n_samples, int burn_in = 500, int thin = 1) {
+    /**
+     * @brief One full block-wise Polya-Gamma + CRT + marginal-r + CPP Gibbs sweep.
+     */
+    void step() {
+        step_continuous_only();
+
+        if (!cfg_.move_cfg.fix_partitions) {
+            if (cfg_.use_blocks) {
+                update_grid_partitions_with_blocks();
+                if (block_mltr_) {
+                    block_mltr_->update(Y_, collect_time_partitions(), state_, rng_);
+                }
+            } else if (cfg_.use_block_mltr) {
+                update_causal_time_partitions_block_mltr_only();
+                block_mltr_->update(Y_, collect_time_partitions(), state_, rng_);
+            }
+        }
+    }
+
+    TensorRegressionTrace run(int n_samples,
+                              int burn_in = 500,
+                              int thin = 1,
+                              std::vector<std::uint8_t> test_mask = {}) {
         if (n_samples < 1 || burn_in < 0 || thin < 1) {
             throw std::invalid_argument("Invalid MCMC iteration counts in TensorRegressionSampler::run");
         }
@@ -265,9 +280,19 @@ public:
         rgsm_accepted_ = 0;
         rgsm_attempted_ = 0;
 
-        for (int b = 0; b < burn_in; ++b) {
+        const int n_continuous_warmup = std::min(50, burn_in / 4);
+        for (int w = 0; w < n_continuous_warmup; ++w) {
+            step_continuous_only();
+        }
+
+        const int remaining_burn_in = burn_in - n_continuous_warmup;
+        for (int b = 0; b < remaining_burn_in; ++b) {
             step();
         }
+
+        const int P = has_dynamic_partitions() ? grid_blocks_.num_partitions() : 0;
+        StreamingModelEvaluator evaluator(
+            Y_.N(), Y_.L(), Y_.T(), cfg_.t_start, P, std::move(test_mask));
 
         TensorRegressionTrace trace;
         trace.N = Y_.N();
@@ -300,14 +325,17 @@ public:
                 step();
             }
 
-            std::vector<std::vector<int>> parts_t(Y_.T());
-            std::vector<int> k_t(Y_.T(), 1);
-            for (int t = 0; t < Y_.T(); ++t) {
-                parts_t[t] = grid_blocks_.partition(t).assignments();
-                k_t[t] = grid_blocks_.partition(t).K();
+            std::vector<std::vector<int>> parts_s(P);
+            std::vector<int> k_s(P, 1);
+            for (int p = 0; p < P; ++p) {
+                parts_s[p] = grid_blocks_.partition(p).assignments();
+                k_s[p] = grid_blocks_.partition(p).K();
             }
-            trace.partitions.push_back(std::move(parts_t));
-            trace.K.push_back(std::move(k_t));
+
+            evaluator.update(Y_, state_, parts_s);
+
+            trace.partitions.push_back(std::move(parts_s));
+            trace.K.push_back(std::move(k_s));
 
             trace.a_out.push_back(degrees_.raw_out());
             trace.a_in.push_back(degrees_.raw_in());
@@ -315,14 +343,18 @@ public:
             trace.alpha.push_back(intercept_.alpha());
             trace.delta.push_back(intercept_.delta());
 
-            std::vector<std::vector<double>> slices_A;
-            slices_A.reserve(static_cast<std::size_t>(Y_.L()) * Y_.T());
-            for (int l = 0; l < Y_.L(); ++l) {
-                for (int t = 0; t < Y_.T(); ++t) {
-                    slices_A.push_back(grid_blocks_.slice_block(l, t).raw_matrix());
+            if (cfg_.use_blocks) {
+                std::vector<std::vector<double>> slices_A;
+                slices_A.reserve(static_cast<std::size_t>(Y_.L()) * Y_.T());
+                for (int l = 0; l < Y_.L(); ++l) {
+                    for (int t = 0; t < Y_.T(); ++t) {
+                        slices_A.push_back(grid_blocks_.slice_block(l, t).raw_matrix());
+                    }
                 }
+                trace.A.push_back(std::move(slices_A));
+            } else {
+                trace.A.emplace_back();
             }
-            trace.A.push_back(std::move(slices_A));
 
             if (mltr_) {
                 trace.B1.push_back(mltr_->B1());
@@ -348,6 +380,16 @@ public:
         trace.rgsm_acceptance_rate = (rgsm_attempted_ > 0)
             ? (static_cast<double>(rgsm_accepted_) / static_cast<double>(rgsm_attempted_))
             : 0.0;
+
+        trace.eval = evaluator.finalize(Y_);
+        if (P > 0) {
+            trace.psm.reserve(P);
+            for (int p = 0; p < P; ++p) {
+                trace.psm.push_back(evaluator.posterior_similarity_matrix(p));
+            }
+        }
+        trace.r_ess = StreamingModelEvaluator::compute_ess(trace.r);
+        trace.mu0_ess = StreamingModelEvaluator::compute_ess(trace.mu0);
         return trace;
     }
 
@@ -388,63 +430,177 @@ private:
     }
 
     /**
-     * @brief Updates time-indexed partitions Pi_t (t >= t_start) paired with zero-sum slice
-     * block matrices A^{(l,t)} under the causal Markovian CPP prior (Eq. 2.15), including
-     * auxiliary exchange moves for Z(Pi_t, psi_T) when t < T - 1.
+     * @brief Generalized partition updater supporting Shared, PerLayer (M5.2/M5.4),
+     * PerTime (M5.3/M5.5), and PerLayerTime CPP priors.
      */
-    void update_causal_time_partitions_with_blocks() {
+    void update_grid_partitions_with_blocks() {
         const int N = Y_.N();
         const int L = Y_.L();
         const int T = Y_.T();
+        const int t_start = cfg_.t_start;
+        const bool track_rgsm = (cfg_.move_cfg.do_split_merge && N >= 2);
 
-        std::vector<int> all_layers(L);
-        std::iota(all_layers.begin(), all_layers.end(), 0);
-
-        for (int t = cfg_.t_start; t < T; ++t) {
-            auto& pi_t = grid_blocks_.partition(t);
-            const partitions::GnedinPartition* pi_prev =
-                (t > cfg_.t_start) ? &grid_blocks_.partition(t - 1) : nullptr;
-            const partitions::GnedinPartition* pi_next =
-                (t + 1 < T) ? &grid_blocks_.partition(t + 1) : nullptr;
-
-            std::vector<std::pair<int, int>> slices_t;
-            slices_t.reserve(L);
-            for (int l = 0; l < L; ++l) {
-                slices_t.emplace_back(l, t);
-            }
-
-            std::vector<const partitions::GnedinPartition*> nbrs;
-            std::vector<double> strengths;
-            if (psi_T_ > 0.0) {
-                if (pi_prev != nullptr) {
-                    nbrs.push_back(pi_prev);
-                    strengths.push_back(psi_T_);
+        switch (grid_blocks_.mode()) {
+            case predictors::PartitionIndexingMode::Shared: {
+                std::vector<std::pair<int, int>> slices;
+                slices.reserve(static_cast<std::size_t>(L) * (T - t_start));
+                for (int l = 0; l < L; ++l) {
+                    for (int t = t_start; t < T; ++t) {
+                        slices.emplace_back(l, t);
+                    }
                 }
-                if (pi_next != nullptr) {
-                    nbrs.push_back(pi_next);
-                    strengths.push_back(psi_T_);
+                if (track_rgsm) {
+                    ++rgsm_attempted_;
                 }
+                if (update_grid_partition(
+                        Y_, grid_blocks_, 0, slices, state_, cfg_.move_cfg, rng_, {}, {})) {
+                    ++rgsm_accepted_;
+                }
+                break;
             }
 
-            if (cfg_.move_cfg.do_split_merge && N >= 2) {
-                ++rgsm_attempted_;
-            }
-            if (update_grid_partition(
-                    Y_, grid_blocks_, t, slices_t, state_, cfg_.move_cfg, rng_, nbrs, strengths)) {
-                ++rgsm_accepted_;
+            case predictors::PartitionIndexingMode::PerLayer: {
+                std::vector<std::pair<int, int>> slices(T - t_start);
+                std::vector<const partitions::GnedinPartition*> nbrs;
+                std::vector<double> strengths;
+                for (int l = 0; l < L; ++l) {
+                    for (int t = t_start; t < T; ++t) {
+                        slices[t - t_start] = {l, t};
+                    }
+                    nbrs.clear();
+                    strengths.clear();
+                    if (psi_L_ > 0.0) {
+                        for (int m = 0; m < L; ++m) {
+                            if (m != l) {
+                                nbrs.push_back(&grid_blocks_.partition(m));
+                                strengths.push_back(psi_L_);
+                            }
+                        }
+                    }
+                    if (track_rgsm) {
+                        ++rgsm_attempted_;
+                    }
+                    if (update_grid_partition(
+                            Y_, grid_blocks_, l, slices, state_, cfg_.move_cfg, rng_, nbrs, strengths)) {
+                        ++rgsm_accepted_;
+                    }
+                }
+                break;
             }
 
-            if (psi_T_ > 0.0 && pi_next != nullptr) {
-                exchange_move_temporal_normalizer(
-                    Y_, grid_blocks_, t, all_layers,
-                    pi_t, pi_prev, pi_next, psi_T_, state_, rng_);
+            case predictors::PartitionIndexingMode::PerTime: {
+                std::vector<int> all_layers(L);
+                std::iota(all_layers.begin(), all_layers.end(), 0);
+
+                for (int t = t_start; t < T; ++t) {
+                    auto& pi_t = grid_blocks_.partition(t);
+                    const partitions::GnedinPartition* pi_prev =
+                        (t > t_start) ? &grid_blocks_.partition(t - 1) : nullptr;
+                    const partitions::GnedinPartition* pi_next =
+                        (t + 1 < T) ? &grid_blocks_.partition(t + 1) : nullptr;
+
+                    std::vector<std::pair<int, int>> slices_t;
+                    slices_t.reserve(L);
+                    for (int l = 0; l < L; ++l) {
+                        slices_t.emplace_back(l, t);
+                    }
+
+                    std::vector<const partitions::GnedinPartition*> nbrs;
+                    std::vector<double> strengths;
+                    if (psi_T_ > 0.0) {
+                        if (pi_prev != nullptr) {
+                            nbrs.push_back(pi_prev);
+                            strengths.push_back(psi_T_);
+                        }
+                        if (pi_next != nullptr) {
+                            nbrs.push_back(pi_next);
+                            strengths.push_back(psi_T_);
+                        }
+                    }
+
+                    if (track_rgsm) {
+                        ++rgsm_attempted_;
+                    }
+                    if (update_grid_partition(
+                            Y_, grid_blocks_, t, slices_t, state_, cfg_.move_cfg, rng_, nbrs, strengths)) {
+                        ++rgsm_accepted_;
+                    }
+
+                    if (psi_T_ > 0.0 && pi_next != nullptr) {
+                        exchange_move_temporal_normalizer(
+                            Y_, grid_blocks_, t, all_layers,
+                            pi_t, pi_prev, pi_next, psi_T_, state_, rng_);
+                    }
+                }
+                break;
+            }
+
+            case predictors::PartitionIndexingMode::PerLayerTime: {
+                for (int l = 0; l < L; ++l) {
+                    const std::vector<int> single_layer = {l};
+                    for (int t = t_start; t < T; ++t) {
+                        const int p_idx = grid_blocks_.partition_index(l, t);
+                        const std::vector<std::pair<int, int>> single_slice = {{l, t}};
+
+                        auto& pi_lt = grid_blocks_.partition_at(l, t);
+                        const auto* pi_prev =
+                            (t > t_start) ? &grid_blocks_.partition_at(l, t - 1) : nullptr;
+                        const auto* pi_next =
+                            (t + 1 < T) ? &grid_blocks_.partition_at(l, t + 1) : nullptr;
+
+                        std::vector<const partitions::GnedinPartition*> layer_neighbors;
+                        if (psi_L_ > 0.0 && L > 1) {
+                            layer_neighbors.reserve(L - 1);
+                            for (int l_other = 0; l_other < L; ++l_other) {
+                                if (l_other != l) {
+                                    layer_neighbors.push_back(&grid_blocks_.partition_at(l_other, t));
+                                }
+                            }
+                        }
+
+                        std::vector<const partitions::GnedinPartition*> all_nbrs;
+                        std::vector<double> all_strengths;
+                        if (psi_T_ > 0.0) {
+                            if (pi_prev != nullptr) {
+                                all_nbrs.push_back(pi_prev);
+                                all_strengths.push_back(psi_T_);
+                            }
+                            if (pi_next != nullptr) {
+                                all_nbrs.push_back(pi_next);
+                                all_strengths.push_back(psi_T_);
+                            }
+                        }
+                        if (psi_L_ > 0.0) {
+                            for (const auto* ln : layer_neighbors) {
+                                all_nbrs.push_back(ln);
+                                all_strengths.push_back(psi_L_);
+                            }
+                        }
+
+                        if (track_rgsm) {
+                            ++rgsm_attempted_;
+                        }
+                        if (update_grid_partition(
+                                Y_, grid_blocks_, p_idx, single_slice, state_, cfg_.move_cfg, rng_,
+                                all_nbrs, all_strengths)) {
+                            ++rgsm_accepted_;
+                        }
+
+                        if (psi_T_ > 0.0 && pi_next != nullptr) {
+                            exchange_move_temporal_normalizer(
+                                Y_, grid_blocks_, t, single_layer,
+                                pi_lt, pi_prev, pi_next, psi_T_, state_, rng_,
+                                layer_neighbors, psi_L_);
+                        }
+                    }
+                }
+                break;
             }
         }
     }
 
     /**
-     * @brief Neal Algorithm 8 partition sweep for Model 5.2.2 (use_blocks=false, use_block_mltr=true)
-     * where Pi_t enters H_t exclusively through the block-reduced multilinear tensor operator.
+     * @brief Neal Algorithm 8 partition sweep when use_blocks=false, use_block_mltr=true.
      */
     void update_causal_time_partitions_block_mltr_only() {
         const int N = Y_.N();
@@ -631,6 +787,7 @@ private:
     std::unique_ptr<predictors::MLTREffect> mltr_;
     std::unique_ptr<predictors::BlockMLTREffect> block_mltr_;
     std::unique_ptr<predictors::ArrayNormalShock> shock_;
+    double psi_L_;
     double psi_T_;
     std::mt19937_64 rng_;
     int rgsm_accepted_ = 0;

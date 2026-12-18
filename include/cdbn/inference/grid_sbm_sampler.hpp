@@ -1306,18 +1306,20 @@ public:
 
     void step_continuous_only() {
         ++iter_counter_;
+        const int n_sub = std::max(1, move_cfg_.n_cont_substeps);
+        for (int s = 0; s < n_sub; ++s) {
+            // 1. Polya-Gamma auxiliary variables
+            state_.sample_polya_gamma(Y_, rng_);
 
-        // 1. Polya-Gamma auxiliary variables
-        state_.sample_polya_gamma(Y_, rng_);
+            // 2. Joint exact Gaussian Gibbs draw for (mu0, alpha, delta, a^{out}, a^{in}, A^{(l,t)})
+            //    projected onto all zero-sum identifiability hyperplanes
+            predictors::update_joint_structural_block(
+                Y_, state_, rng_, &intercept_, &degrees_, nullptr, nullptr, &grid_blocks_);
 
-        // 2. Joint exact Gaussian Gibbs draw for (mu0, alpha, delta, a^{out}, a^{in}, A^{(l,t)})
-        //    projected onto all zero-sum identifiability hyperplanes
-        predictors::update_joint_structural_block(
-            Y_, state_, rng_, &intercept_, &degrees_, nullptr, nullptr, &grid_blocks_);
-
-        // 3. CRT latent counts and dispersion parameter r (augmented + collapsed marginal MH)
-        state_.sample_crt_and_dispersion(Y_, rng_);
-        state_.sample_r_marginal_mh(Y_, rng_, 0.25);
+            // 3. CRT latent counts and dispersion parameter r (augmented + collapsed marginal MH)
+            state_.sample_crt_and_dispersion(Y_, rng_);
+            state_.sample_r_marginal_mh(Y_, rng_, 0.25);
+        }
     }
 
     void step() {
@@ -1328,17 +1330,20 @@ public:
         const bool track_rgsm = (move_cfg_.do_split_merge && N >= 2);
         ++iter_counter_;
 
-        // 1. Polya-Gamma auxiliary variables
-        state_.sample_polya_gamma(Y_, rng_);
+        const int n_sub = std::max(1, move_cfg_.n_cont_substeps);
+        for (int s = 0; s < n_sub; ++s) {
+            // 1. Polya-Gamma auxiliary variables
+            state_.sample_polya_gamma(Y_, rng_);
 
-        // 2. Joint exact Gaussian Gibbs draw for (mu0, alpha, delta, a^{out}, a^{in}, A^{(l,t)})
-        //    projected onto all zero-sum identifiability hyperplanes
-        predictors::update_joint_structural_block(
-            Y_, state_, rng_, &intercept_, &degrees_, nullptr, nullptr, &grid_blocks_);
+            // 2. Joint exact Gaussian Gibbs draw for (mu0, alpha, delta, a^{out}, a^{in}, A^{(l,t)})
+            //    projected onto all zero-sum identifiability hyperplanes
+            predictors::update_joint_structural_block(
+                Y_, state_, rng_, &intercept_, &degrees_, nullptr, nullptr, &grid_blocks_);
 
-        // 3. CRT latent counts and dispersion parameter r (augmented + collapsed marginal MH)
-        state_.sample_crt_and_dispersion(Y_, rng_);
-        state_.sample_r_marginal_mh(Y_, rng_, 0.25);
+            // 3. CRT latent counts and dispersion parameter r (augmented + collapsed marginal MH)
+            state_.sample_crt_and_dispersion(Y_, rng_);
+            state_.sample_r_marginal_mh(Y_, rng_, 0.25);
+        }
 
         // 4. Grid partition updates with scale-invariant CPP penalties (skipped when fix_partitions is true)
         if (!move_cfg_.fix_partitions) {

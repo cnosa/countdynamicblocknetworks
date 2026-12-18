@@ -246,10 +246,6 @@ inline void update_joint_structural_block(
     };
 
     // Helper to marginalize a single zero-sum constrained K x K block matrix A (K_sq entries)
-    // Given diagonal precision D_a = prec_A + sum_w, cross-coupling X_ag (K_sq x d_glob), and RHS r_a:
-    // Under sum_{gk} A_{gk} = 0, the constrained precision inverse of A is:
-    //   Sigma_A = D_a^{-1} - (D_a^{-1} 1 1^T D_a^{-1}) / (1^T D_a^{-1} 1).
-    // Applying Schur complement updates Q_gg -= X_ga Sigma_A X_ag and b_g -= X_ga Sigma_A r_a!
     auto schur_marginalize_block = [&](int K_mat,
                                        double prec_A,
                                        const std::vector<double>& sum_w_a,
@@ -270,7 +266,6 @@ inline void update_joint_structural_block(
         }
         const double inv_sum_inv_d = 1.0 / sum_inv_d;
 
-        // c_vec[p] = sum_{gk} inv_d[gk] * X_ag[gk, p]
         std::vector<double> c_vec(d_glob, 0.0);
         double c_rhs = 0.0;
         for (int gk = 0; gk < K_sq; ++gk) {
@@ -287,7 +282,6 @@ inline void update_joint_structural_block(
             }
         }
 
-        // Subtract rank-1 zero-sum correction from b_acc and Q_acc
         const double scale_rhs = c_rhs * inv_sum_inv_d;
         for (int p = 0; p < d_glob; ++p) {
             if (c_vec[p] != 0.0) {
@@ -397,7 +391,6 @@ inline void update_joint_structural_block(
             }
         }
 
-        // Parallelize across slices (l, t) when T_eff * L > 1
 #pragma omp parallel if (n_slices > 1 && d_glob > 0)
         {
             std::vector<double> Q_local(static_cast<std::size_t>(d_glob) * d_glob, 0.0);
@@ -554,7 +547,6 @@ inline void update_joint_structural_block(
         }
 
         // Step 4: Sample each slice block matrix A^{(l,t)} | theta_glob, sum A^{(l,t)}_{gk} = 0
-        // and update state.H in parallel across slices
         const uint64_t base_seed = detail::struct_splitmix64(static_cast<uint64_t>(rng()));
 
 #pragma omp parallel for schedule(static) if (n_slices > 1)
@@ -574,7 +566,6 @@ inline void update_joint_structural_block(
                 const int K_sq = K_lt * K_lt;
                 const double prec_A = A_lt.inv_sigma_A_sq();
 
-                // Recompute conditional RHS given new theta_glob
                 std::vector<double> cond_rhs(K_sq, 0.0);
                 for (int i = 0; i < N; ++i) {
                     const int g = pi_lt.assignment(i);
@@ -605,7 +596,6 @@ inline void update_joint_structural_block(
                     }
                 }
 
-                // Independent Gaussian draw + exact precision-weighted zero-sum projection
                 std::vector<double> inv_d(K_sq, 0.0);
                 double sum_inv_d = 0.0;
                 double sum_a = 0.0;
@@ -623,7 +613,6 @@ inline void update_joint_structural_block(
                 }
             }
 
-            // Update state.H for slice (l, t)
             for (int i = 0; i < N; ++i) {
                 const int g = pi_lt.assignment(i);
                 for (int j = 0; j < N; ++j) {
@@ -662,9 +651,37 @@ inline void update_joint_structural_block(
             degrees->set_parameters(new_a_out, new_a_in);
         }
         return;
+    } else {
+        // Global-only path (M5.1: intercept + degrees without blocks)
+        int act[5];
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < N; ++j) {
+                if (i == j) {
+                    continue;
+                }
+                for (int l = 0; l < L; ++l) {
+                    for (int t = t_start; t < T; ++t) {
+                        double h_glob_old = 0.0;
+                        const int n_act = get_glob_indices(i, j, l, t, act, h_glob_old);
+                        const double w = state.omega(i, j, l, t);
+                        const double z = state.z(i, j, l, t, Y);
+                        const double h_non_struct = state.H(i, j, l, t) - h_glob_old;
+                        const double rhs = z - w * h_non_struct;
+
+                        for (int r_a = 0; r_a < n_act; ++r_a) {
+                            const int p1 = act[r_a];
+                            b_g[p1] += rhs;
+                            for (int c_a = 0; c_a < n_act; ++c_a) {
+                                Q_gg[static_cast<std::size_t>(p1) * d_glob + act[c_a]] += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // Single BlockEffect (Chapter 3: M3.1) path
+    // Shared global draw for both Global-only (M5.1) and Single BlockEffect (M3.1) paths
     std::vector<double> theta_glob(d_glob, 0.0);
     if (d_glob > 0) {
         detail::dense_cholesky(d_glob, Q_gg);
@@ -747,6 +764,42 @@ inline void update_joint_structural_block(
         }
     }
 
+    // Global-only update (M5.1: no blocks)
+    if (!has_single) {
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < N; ++j) {
+                if (i == j) {
+                    continue;
+                }
+                for (int l = 0; l < L; ++l) {
+                    for (int t = t_start; t < T; ++t) {
+                        double old_contrib = 0.0;
+                        double new_contrib = 0.0;
+                        if (intercept != nullptr) {
+                            old_contrib += (*intercept)(l, t);
+                            new_contrib += new_mu0 + new_alpha[l] + new_delta[t - t_start];
+                        }
+                        if (degrees != nullptr) {
+                            const int s_deg = degrees->per_layer() ? l : 0;
+                            old_contrib += degrees->out(i, l) + degrees->in(j, l);
+                            new_contrib += new_a_out[static_cast<std::size_t>(s_deg) * N + i] +
+                                           new_a_in[static_cast<std::size_t>(s_deg) * N + j];
+                        }
+                        state.H(i, j, l, t) += (new_contrib - old_contrib);
+                    }
+                }
+            }
+        }
+        if (intercept != nullptr) {
+            intercept->set_parameters(new_mu0, new_alpha, new_delta);
+        }
+        if (degrees != nullptr) {
+            degrees->set_parameters(new_a_out, new_a_in);
+        }
+        return;
+    }
+
+    // Single BlockEffect (Chapter 3: M3.1) path
     const int K_single = single_blocks->K();
     std::vector<double> new_single_A(static_cast<std::size_t>(K_single) * K_single, 0.0);
     if (K_single > 1) {
