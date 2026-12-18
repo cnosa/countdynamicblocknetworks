@@ -72,7 +72,6 @@ inline std::vector<double> sample_mvnormal_canonical(int D,
                                                      const std::vector<double>& b,
                                                      RNG& rng) {
     spd_cholesky(D, P);
-    // Forward substitution: L * y = b
     std::vector<double> y(D, 0.0);
     for (int i = 0; i < D; ++i) {
         double sum = b[i];
@@ -82,14 +81,12 @@ inline std::vector<double> sample_mvnormal_canonical(int D,
         y[i] = sum / P[static_cast<std::size_t>(i) * D + i];
     }
 
-    // Perturb: rhs = y + z
     std::normal_distribution<double> std_norm(0.0, 1.0);
     std::vector<double> rhs(D, 0.0);
     for (int i = 0; i < D; ++i) {
         rhs[i] = y[i] + std_norm(rng);
     }
 
-    // Backward substitution: L^T * x = rhs
     std::vector<double> x(D, 0.0);
     for (int i = D - 1; i >= 0; --i) {
         double sum = rhs[i];
@@ -112,10 +109,17 @@ inline double frobenius_norm(const std::vector<double>& M) noexcept {
 }  // namespace detail
 
 /**
- * @brief Node-level Multilinear Tensor Regression predictor (Chapter 5, Eq. 5.1):
- *   M_t^{MLTR} = X_t x_1 B^{(1)} x_2 B^{(2)} x_3 B^{(3)}
- * with B^{(1)}, B^{(2)} in R^{N x N} identified via ||B^{(1)}||_F = ||B^{(2)}||_F = 1
- * and B^{(3)} in R^{L x L}.
+ * @brief Node-level Multilinear Tensor Regression predictor (5-mode general form):
+ *   M_t^{MLTR} = X_t x_1 B^{(1)} x_2 B^{(2)} x_3 B^{(3)} x_4 (b^{(4)})^T x_5 (b^{(5)})^T
+ * where:
+ *   - X_t has shape (N, N, L, P, Q) for each active t_off in [0, T_eff)
+ *   - B^{(1)}, B^{(2)} in R^{N x N} with ||B^{(1)}||_F = ||B^{(2)}||_F = 1
+ *   - B^{(3)} in R^{L x L} (absorbs scale)
+ *   - b^{(4)} in R^P (temporal lag weights) with ||b^{(4)}||_2 = 1
+ *   - b^{(5)} in R^Q (mode-5 covariate/channel weights) with ||b^{(5)}||_2 = 1
+ *
+ * When P = 1 and Q = 1, reduces exactly to the lag-1 3-mode form:
+ *   M_t^{MLTR} = X_t x_1 B^{(1)} x_2 B^{(2)} x_3 B^{(3)}.
  */
 class MLTREffect {
 public:
@@ -129,12 +133,18 @@ public:
                double rho_B2 = -1.0,
                double sigma_B2 = 0.25,
                double rho_B3 = 1.0,
-               double sigma_B3 = 0.5)
+               double sigma_B3 = 0.5,
+               int n_lags = 1,
+               int n_cov = 1,
+               double sigma_b4 = 0.5,
+               double sigma_B5 = 0.5)
         : N_(n_nodes),
           L_(n_layers),
           T_(n_time),
           t_start_(t_start),
           T_eff_(n_time - t_start),
+          P_(n_lags),
+          Q_(n_cov),
           X_(std::move(X_covariates)),
           rho_B1_(rho_B1 > 0.0 ? rho_B1 : (1.0 / std::sqrt(static_cast<double>(n_nodes)))),
           sigma_B1_(sigma_B1),
@@ -142,21 +152,29 @@ public:
           sigma_B2_(sigma_B2),
           rho_B3_(rho_B3),
           sigma_B3_(sigma_B3),
+          sigma_b4_(sigma_b4),
+          sigma_B5_(sigma_B5),
           inv_var_B1_(1.0 / (sigma_B1 * sigma_B1)),
           inv_var_B2_(1.0 / (sigma_B2 * sigma_B2)),
           inv_var_B3_(1.0 / (sigma_B3 * sigma_B3)),
+          inv_var_b4_(1.0 / (sigma_b4 * sigma_b4)),
+          inv_var_B5_(1.0 / (sigma_B5 * sigma_B5)),
           B1_(static_cast<std::size_t>(n_nodes) * n_nodes, 0.0),
           B2_(static_cast<std::size_t>(n_nodes) * n_nodes, 0.0),
           B3_(static_cast<std::size_t>(n_layers) * n_layers, 0.0),
+          b4_(static_cast<std::size_t>(n_lags), 1.0 / std::sqrt(static_cast<double>(n_lags))),
+          B5_(static_cast<std::size_t>(n_cov), 1.0 / std::sqrt(static_cast<double>(n_cov))),
           cached_M_(static_cast<std::size_t>(n_nodes) * n_nodes * n_layers * (n_time - t_start), 0.0) {
-        if (N_ < 2 || L_ < 1 || T_ < 1 || t_start_ < 0 || t_start_ >= T_) {
+        if (N_ < 2 || L_ < 1 || T_ < 1 || P_ < 1 || Q_ < 1 || t_start_ < 0 || t_start_ >= T_) {
             throw std::invalid_argument("Invalid dimensions in MLTREffect");
         }
-        const std::size_t expected_X = static_cast<std::size_t>(N_) * N_ * L_ * T_eff_;
+        const std::size_t expected_X =
+            static_cast<std::size_t>(N_) * N_ * L_ * P_ * Q_ * T_eff_;
         if (X_.size() != expected_X) {
             throw std::invalid_argument("Covariate tensor X size mismatch in MLTREffect");
         }
-        if (sigma_B1_ <= 0.0 || sigma_B2_ <= 0.0 || sigma_B3_ <= 0.0) {
+        if (sigma_B1_ <= 0.0 || sigma_B2_ <= 0.0 || sigma_B3_ <= 0.0 ||
+            sigma_b4_ <= 0.0 || sigma_B5_ <= 0.0) {
             throw std::invalid_argument("MLTREffect requires positive prior standard deviations");
         }
 
@@ -177,10 +195,14 @@ public:
     int T() const noexcept { return T_; }
     int t_start() const noexcept { return t_start_; }
     int T_eff() const noexcept { return T_eff_; }
+    int P() const noexcept { return P_; }
+    int Q() const noexcept { return Q_; }
 
     const std::vector<double>& B1() const noexcept { return B1_; }
     const std::vector<double>& B2() const noexcept { return B2_; }
     const std::vector<double>& B3() const noexcept { return B3_; }
+    const std::vector<double>& b4() const noexcept { return b4_; }
+    const std::vector<double>& B5() const noexcept { return B5_; }
     const std::vector<double>& cached_predictor() const noexcept { return cached_M_; }
 
     double B1(int i, int i_prime) const noexcept {
@@ -193,15 +215,27 @@ public:
         return B3_[static_cast<std::size_t>(l) * L_ + l_prime];
     }
 
+    // Layout of X_: (((((i * N + j) * L + l) * P + p) * Q + q) * T_eff + t_off)
+    double X(int i, int j, int l, int p, int q, int t_off) const noexcept {
+        const std::size_t idx =
+            (((((static_cast<std::size_t>(i) * N_ + j) * L_ + l) * P_ + p) * Q_ + q) * T_eff_) + t_off;
+        return X_[idx];
+    }
+
+    // Backward-compatible accessor for P=1, Q=1
     double X(int i, int j, int l, int t_off) const noexcept {
-        return X_[(((static_cast<std::size_t>(i) * N_ + j) * L_ + l) * T_eff_) + t_off];
+        return X(i, j, l, 0, 0, t_off);
     }
 
     double M(int i, int j, int l, int t_off) const noexcept {
         return cached_M_[(((static_cast<std::size_t>(i) * N_ + j) * L_ + l) * T_eff_) + t_off];
     }
 
-    void set_matrices(std::vector<double> B1, std::vector<double> B2, std::vector<double> B3) {
+    void set_matrices(std::vector<double> B1,
+                      std::vector<double> B2,
+                      std::vector<double> B3,
+                      std::vector<double> b4 = {},
+                      std::vector<double> B5 = {}) {
         if (B1.size() != static_cast<std::size_t>(N_) * N_ ||
             B2.size() != static_cast<std::size_t>(N_) * N_ ||
             B3.size() != static_cast<std::size_t>(L_) * L_) {
@@ -210,7 +244,19 @@ public:
         B1_ = std::move(B1);
         B2_ = std::move(B2);
         B3_ = std::move(B3);
-        enforce_frobenius_identification();
+        if (!b4.empty()) {
+            if (b4.size() != static_cast<std::size_t>(P_)) {
+                throw std::invalid_argument("MLTREffect b4 dimension mismatch");
+            }
+            b4_ = std::move(b4);
+        }
+        if (!B5.empty()) {
+            if (B5.size() != static_cast<std::size_t>(Q_)) {
+                throw std::invalid_argument("MLTREffect B5 dimension mismatch");
+            }
+            B5_ = std::move(B5);
+        }
+        enforce_identification();
         recompute_cached_M();
     }
 
@@ -234,15 +280,22 @@ public:
     }
 
     /**
-     * @brief Block-wise row-conditional Gaussian Gibbs updates for B^{(1)}, B^{(2)}, and B^{(3)}
-     * (Section 5.4), preserving ||B^{(1)}||_F = ||B^{(2)}||_F = 1 and synchronizing state.H.
+     * @brief Block-wise Gaussian Gibbs updates for B1, B2, B3, b4 (if P>1), and B5 (if Q>1),
+     * preserving unit-norm identification and synchronizing state.H.
      */
     template <typename RNG>
     void update(const data::NetworkTensor& Y, inference::AugmentationState& state, RNG& rng) {
         validate_state(state);
-        update_B1(Y, state, rng);
-        update_B2(Y, state, rng);
-        update_B3(Y, state, rng);
+        const std::vector<double> X_eff = contract_modes_4_5();
+        update_B1(Y, X_eff, state, rng);
+        update_B2(Y, X_eff, state, rng);
+        update_B3(Y, X_eff, state, rng);
+        if (P_ > 1) {
+            update_b4(Y, state, rng);
+        }
+        if (Q_ > 1) {
+            update_B5(Y, state, rng);
+        }
     }
 
 private:
@@ -252,31 +305,64 @@ private:
         }
     }
 
-    void enforce_frobenius_identification() noexcept {
-        const double s1 = detail::frobenius_norm(B1_);
-        if (s1 > 1e-12) {
-            const double inv_s1 = 1.0 / s1;
-            for (double& v : B1_) {
-                v *= inv_s1;
+    static double normalize_into_B3(std::vector<double>& vec, std::vector<double>& B3) noexcept {
+        const double s = detail::frobenius_norm(vec);
+        if (s > 1e-12) {
+            const double inv_s = 1.0 / s;
+            for (double& v : vec) {
+                v *= inv_s;
             }
-            for (double& v : B3_) {
-                v *= s1;
-            }
-        }
-        const double s2 = detail::frobenius_norm(B2_);
-        if (s2 > 1e-12) {
-            const double inv_s2 = 1.0 / s2;
-            for (double& v : B2_) {
-                v *= inv_s2;
-            }
-            for (double& v : B3_) {
-                v *= s2;
+            for (double& v : B3) {
+                v *= s;
             }
         }
+        return s;
+    }
+
+    void enforce_identification() noexcept {
+        normalize_into_B3(B1_, B3_);
+        normalize_into_B3(B2_, B3_);
+        normalize_into_B3(b4_, B3_);
+        normalize_into_B3(B5_, B3_);
+    }
+
+    // X_eff[i', j', l', t_off] = sum_{p, q} b4[p] * B5[q] * X(i', j', l', p, q, t_off)
+    std::vector<double> contract_modes_4_5() const {
+        const std::size_t sz = static_cast<std::size_t>(N_) * N_ * L_ * T_eff_;
+        std::vector<double> X_eff(sz, 0.0);
+        for (int ip = 0; ip < N_; ++ip) {
+            for (int jp = 0; jp < N_; ++jp) {
+                for (int lp = 0; lp < L_; ++lp) {
+                    for (int p = 0; p < P_; ++p) {
+                        const double w4 = b4_[p];
+                        if (w4 == 0.0) {
+                            continue;
+                        }
+                        for (int q = 0; q < Q_; ++q) {
+                            const double w45 = w4 * B5_[q];
+                            if (w45 == 0.0) {
+                                continue;
+                            }
+                            for (int t_off = 0; t_off < T_eff_; ++t_off) {
+                                const std::size_t idx =
+                                    (((static_cast<std::size_t>(ip) * N_ + jp) * L_ + lp) * T_eff_) + t_off;
+                                X_eff[idx] += w45 * X(ip, jp, lp, p, q, t_off);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return X_eff;
+    }
+
+    inline double Xeff_at(const std::vector<double>& X_eff,
+                          int i, int j, int l, int t_off) const noexcept {
+        return X_eff[(((static_cast<std::size_t>(i) * N_ + j) * L_ + l) * T_eff_) + t_off];
     }
 
     void recompute_cached_M() {
-        // Step 1: C3[i', j', l, t_off] = sum_{l'} B3(l, l') * X(i', j', l', t_off)
+        const std::vector<double> X_eff = contract_modes_4_5();
         std::vector<double> C3(static_cast<std::size_t>(N_) * N_ * L_ * T_eff_, 0.0);
         for (int ip = 0; ip < N_; ++ip) {
             for (int jp = 0; jp < N_; ++jp) {
@@ -289,14 +375,13 @@ private:
                         for (int t_off = 0; t_off < T_eff_; ++t_off) {
                             const std::size_t idx =
                                 (((static_cast<std::size_t>(ip) * N_ + jp) * L_ + l) * T_eff_) + t_off;
-                            C3[idx] += b3 * X(ip, jp, lp, t_off);
+                            C3[idx] += b3 * Xeff_at(X_eff, ip, jp, lp, t_off);
                         }
                     }
                 }
             }
         }
 
-        // Step 2: C23[i', j, l, t_off] = sum_{j'} B2(j, j') * C3[i', j', l, t_off]
         std::vector<double> C23(static_cast<std::size_t>(N_) * N_ * L_ * T_eff_, 0.0);
         for (int ip = 0; ip < N_; ++ip) {
             for (int j = 0; j < N_; ++j) {
@@ -318,7 +403,6 @@ private:
             }
         }
 
-        // Step 3: M[i, j, l, t_off] = sum_{i'} B1(i, i') * C23[i', j, l, t_off]
         std::fill(cached_M_.begin(), cached_M_.end(), 0.0);
         for (int i = 0; i < N_; ++i) {
             for (int ip = 0; ip < N_; ++ip) {
@@ -345,8 +429,10 @@ private:
     }
 
     template <typename RNG>
-    void update_B1(const data::NetworkTensor& Y, inference::AugmentationState& state, RNG& rng) {
-        // Precompute F1[(j, l, t_off), i'] = (X_t x_2 B2 x_3 B3)_{i', j, l}
+    void update_B1(const data::NetworkTensor& Y,
+                   const std::vector<double>& X_eff,
+                   inference::AugmentationState& state,
+                   RNG& rng) {
         const std::size_t n_obs = static_cast<std::size_t>(N_) * L_ * T_eff_;
         std::vector<double> C3(static_cast<std::size_t>(N_) * N_ * L_ * T_eff_, 0.0);
         for (int ip = 0; ip < N_; ++ip) {
@@ -357,7 +443,7 @@ private:
                         for (int t_off = 0; t_off < T_eff_; ++t_off) {
                             const std::size_t idx =
                                 (((static_cast<std::size_t>(ip) * N_ + jp) * L_ + l) * T_eff_) + t_off;
-                            C3[idx] += b3 * X(ip, jp, lp, t_off);
+                            C3[idx] += b3 * Xeff_at(X_eff, ip, jp, lp, t_off);
                         }
                     }
                 }
@@ -451,22 +537,16 @@ private:
                 }
             }
         }
-
-        // Enforce ||B1||_F = 1 by transferring norm into B3 (leaves M and state.H invariant)
-        const double s1 = detail::frobenius_norm(B1_);
-        if (s1 > 1e-12) {
-            const double inv_s1 = 1.0 / s1;
-            for (double& v : B1_) {
-                v *= inv_s1;
-            }
-            for (double& v : B3_) {
-                v *= s1;
-            }
-        }
+        normalize_into_B1_B3_();
     }
 
+    void normalize_into_B1_B3_() noexcept { normalize_into_B3(B1_, B3_); }
+
     template <typename RNG>
-    void update_B2(const data::NetworkTensor& Y, inference::AugmentationState& state, RNG& rng) {
+    void update_B2(const data::NetworkTensor& Y,
+                   const std::vector<double>& X_eff,
+                   inference::AugmentationState& state,
+                   RNG& rng) {
         const std::size_t n_obs = static_cast<std::size_t>(N_) * L_ * T_eff_;
         std::vector<double> C3(static_cast<std::size_t>(N_) * N_ * L_ * T_eff_, 0.0);
         for (int ip = 0; ip < N_; ++ip) {
@@ -477,14 +557,13 @@ private:
                         for (int t_off = 0; t_off < T_eff_; ++t_off) {
                             const std::size_t idx =
                                 (((static_cast<std::size_t>(ip) * N_ + jp) * L_ + l) * T_eff_) + t_off;
-                            C3[idx] += b3 * X(ip, jp, lp, t_off);
+                            C3[idx] += b3 * Xeff_at(X_eff, ip, jp, lp, t_off);
                         }
                     }
                 }
             }
         }
 
-        // F2[(i, l, t_off), j'] = (X_t x_1 B1 x_3 B3)_{i, j', l}
         std::vector<double> F2(n_obs * N_, 0.0);
         for (int i = 0; i < N_; ++i) {
             for (int l = 0; l < L_; ++l) {
@@ -572,23 +651,14 @@ private:
                 }
             }
         }
-
-        // Enforce ||B2||_F = 1 by transferring norm into B3 (leaves M and state.H invariant)
-        const double s2 = detail::frobenius_norm(B2_);
-        if (s2 > 1e-12) {
-            const double inv_s2 = 1.0 / s2;
-            for (double& v : B2_) {
-                v *= inv_s2;
-            }
-            for (double& v : B3_) {
-                v *= s2;
-            }
-        }
+        normalize_into_B3(B2_, B3_);
     }
 
     template <typename RNG>
-    void update_B3(const data::NetworkTensor& Y, inference::AugmentationState& state, RNG& rng) {
-        // C1[i, j', l', t_off] = sum_{i'} B1(i, i') * X(i', j', l', t_off)
+    void update_B3(const data::NetworkTensor& Y,
+                   const std::vector<double>& X_eff,
+                   inference::AugmentationState& state,
+                   RNG& rng) {
         std::vector<double> C1(static_cast<std::size_t>(N_) * N_ * L_ * T_eff_, 0.0);
         for (int i = 0; i < N_; ++i) {
             for (int ip = 0; ip < N_; ++ip) {
@@ -598,14 +668,13 @@ private:
                         for (int t_off = 0; t_off < T_eff_; ++t_off) {
                             const std::size_t idx =
                                 (((static_cast<std::size_t>(i) * N_ + jp) * L_ + lp) * T_eff_) + t_off;
-                            C1[idx] += b1 * X(ip, jp, lp, t_off);
+                            C1[idx] += b1 * Xeff_at(X_eff, ip, jp, lp, t_off);
                         }
                     }
                 }
             }
         }
 
-        // F3[(i, j, t_off), l'] = sum_{j'} B2(j, j') * C1[i, j', l', t_off]
         const std::size_t n_obs = static_cast<std::size_t>(N_) * N_ * T_eff_;
         std::vector<double> F3(n_obs * L_, 0.0);
         for (int i = 0; i < N_; ++i) {
@@ -699,11 +768,189 @@ private:
         }
     }
 
+    template <typename RNG>
+    void update_b4(const data::NetworkTensor& Y, inference::AugmentationState& state, RNG& rng) {
+        std::vector<double> Prec(static_cast<std::size_t>(P_) * P_, 0.0);
+        std::vector<double> rhs(P_, 0.0);
+        for (int p = 0; p < P_; ++p) {
+            Prec[static_cast<std::size_t>(p) * P_ + p] = inv_var_b4_;
+        }
+
+        // Basis per lag p: F4_p[i, j, l, t_off] = (X_{p} x_5 B5) x_1 B1 x_2 B2 x_3 B3
+        std::vector<double> f_vec(P_, 0.0);
+        std::vector<double> C3(static_cast<std::size_t>(N_) * N_ * L_ * P_, 0.0);
+
+        for (int t_off = 0; t_off < T_eff_; ++t_off) {
+            const int t = t_start_ + t_off;
+            std::fill(C3.begin(), C3.end(), 0.0);
+            for (int p = 0; p < P_; ++p) {
+                for (int ip = 0; ip < N_; ++ip) {
+                    for (int jp = 0; jp < N_; ++jp) {
+                        for (int lp = 0; lp < L_; ++lp) {
+                            double xq = 0.0;
+                            for (int q = 0; q < Q_; ++q) {
+                                xq += B5_[q] * X(ip, jp, lp, p, q, t_off);
+                            }
+                            for (int l = 0; l < L_; ++l) {
+                                C3[(((static_cast<std::size_t>(ip) * N_ + jp) * L_ + l) * P_) + p] +=
+                                    B3(l, lp) * xq;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < N_; ++i) {
+                for (int j = 0; j < N_; ++j) {
+                    if (i == j) {
+                        continue;
+                    }
+                    for (int l = 0; l < L_; ++l) {
+                        std::fill(f_vec.begin(), f_vec.end(), 0.0);
+                        for (int ip = 0; ip < N_; ++ip) {
+                            const double b1 = B1(i, ip);
+                            for (int jp = 0; jp < N_; ++jp) {
+                                const double b12 = b1 * B2(j, jp);
+                                const std::size_t base =
+                                    (((static_cast<std::size_t>(ip) * N_ + jp) * L_ + l) * P_);
+                                for (int p = 0; p < P_; ++p) {
+                                    f_vec[p] += b12 * C3[base + p];
+                                }
+                            }
+                        }
+                        const double w = state.omega(i, j, l, t);
+                        const double z = state.z(i, j, l, t, Y);
+                        const double old_m = M(i, j, l, t_off);
+                        const double r_res = z - w * (state.H(i, j, l, t) - old_m);
+
+                        for (int p1 = 0; p1 < P_; ++p1) {
+                            rhs[p1] += r_res * f_vec[p1];
+                            const double wf = w * f_vec[p1];
+                            for (int p2 = p1; p2 < P_; ++p2) {
+                                Prec[static_cast<std::size_t>(p1) * P_ + p2] += wf * f_vec[p2];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int p1 = 0; p1 < P_; ++p1) {
+            for (int p2 = 0; p2 < p1; ++p2) {
+                Prec[static_cast<std::size_t>(p1) * P_ + p2] =
+                    Prec[static_cast<std::size_t>(p2) * P_ + p1];
+            }
+        }
+
+        b4_ = detail::sample_mvnormal_canonical(P_, Prec, rhs, rng);
+        normalize_into_B3(b4_, B3_);
+        recompute_cached_M_and_sync_H(state);
+    }
+
+    template <typename RNG>
+    void update_B5(const data::NetworkTensor& Y, inference::AugmentationState& state, RNG& rng) {
+        std::vector<double> Prec(static_cast<std::size_t>(Q_) * Q_, 0.0);
+        std::vector<double> rhs(Q_, 0.0);
+        for (int q = 0; q < Q_; ++q) {
+            Prec[static_cast<std::size_t>(q) * Q_ + q] = inv_var_B5_;
+        }
+
+        std::vector<double> f_vec(Q_, 0.0);
+        std::vector<double> C3(static_cast<std::size_t>(N_) * N_ * L_ * Q_, 0.0);
+
+        for (int t_off = 0; t_off < T_eff_; ++t_off) {
+            const int t = t_start_ + t_off;
+            std::fill(C3.begin(), C3.end(), 0.0);
+            for (int q = 0; q < Q_; ++q) {
+                for (int ip = 0; ip < N_; ++ip) {
+                    for (int jp = 0; jp < N_; ++jp) {
+                        for (int lp = 0; lp < L_; ++lp) {
+                            double xp = 0.0;
+                            for (int p = 0; p < P_; ++p) {
+                                xp += b4_[p] * X(ip, jp, lp, p, q, t_off);
+                            }
+                            for (int l = 0; l < L_; ++l) {
+                                C3[(((static_cast<std::size_t>(ip) * N_ + jp) * L_ + l) * Q_) + q] +=
+                                    B3(l, lp) * xp;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < N_; ++i) {
+                for (int j = 0; j < N_; ++j) {
+                    if (i == j) {
+                        continue;
+                    }
+                    for (int l = 0; l < L_; ++l) {
+                        std::fill(f_vec.begin(), f_vec.end(), 0.0);
+                        for (int ip = 0; ip < N_; ++ip) {
+                            const double b1 = B1(i, ip);
+                            for (int jp = 0; jp < N_; ++jp) {
+                                const double b12 = b1 * B2(j, jp);
+                                const std::size_t base =
+                                    (((static_cast<std::size_t>(ip) * N_ + jp) * L_ + l) * Q_);
+                                for (int q = 0; q < Q_; ++q) {
+                                    f_vec[q] += b12 * C3[base + q];
+                                }
+                            }
+                        }
+                        const double w = state.omega(i, j, l, t);
+                        const double z = state.z(i, j, l, t, Y);
+                        const double old_m = M(i, j, l, t_off);
+                        const double r_res = z - w * (state.H(i, j, l, t) - old_m);
+
+                        for (int q1 = 0; q1 < Q_; ++q1) {
+                            rhs[q1] += r_res * f_vec[q1];
+                            const double wf = w * f_vec[q1];
+                            for (int q2 = q1; q2 < Q_; ++q2) {
+                                Prec[static_cast<std::size_t>(q1) * Q_ + q2] += wf * f_vec[q2];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int q1 = 0; q1 < Q_; ++q1) {
+            for (int q2 = 0; q2 < q1; ++q2) {
+                Prec[static_cast<std::size_t>(q1) * Q_ + q2] =
+                    Prec[static_cast<std::size_t>(q2) * Q_ + q1];
+            }
+        }
+
+        B5_ = detail::sample_mvnormal_canonical(Q_, Prec, rhs, rng);
+        normalize_into_B3(B5_, B3_);
+        recompute_cached_M_and_sync_H(state);
+    }
+
+    void recompute_cached_M_and_sync_H(inference::AugmentationState& state) {
+        const std::vector<double> old_M = cached_M_;
+        recompute_cached_M();
+        for (int i = 0; i < N_; ++i) {
+            for (int j = 0; j < N_; ++j) {
+                if (i == j) {
+                    continue;
+                }
+                for (int l = 0; l < L_; ++l) {
+                    for (int t_off = 0; t_off < T_eff_; ++t_off) {
+                        const std::size_t m_idx =
+                            (((static_cast<std::size_t>(i) * N_ + j) * L_ + l) * T_eff_) + t_off;
+                        state.H(i, j, l, t_start_ + t_off) += (cached_M_[m_idx] - old_M[m_idx]);
+                    }
+                }
+            }
+        }
+    }
+
     int N_;
     int L_;
     int T_;
     int t_start_;
     int T_eff_;
+    int P_;
+    int Q_;
     std::vector<double> X_;
     double rho_B1_;
     double sigma_B1_;
@@ -711,21 +958,24 @@ private:
     double sigma_B2_;
     double rho_B3_;
     double sigma_B3_;
+    double sigma_b4_;
+    double sigma_B5_;
     double inv_var_B1_;
     double inv_var_B2_;
     double inv_var_B3_;
+    double inv_var_b4_;
+    double inv_var_B5_;
     std::vector<double> B1_;
     std::vector<double> B2_;
     std::vector<double> B3_;
+    std::vector<double> b4_;
+    std::vector<double> B5_;
     std::vector<double> cached_M_;
 };
 
 /**
  * @brief Community-reduced Multilinear Tensor Regression operator (Chapter 5, Section 5.2,
- * Models 2 and 3):
- *   m_{i,j,l,t}^{Block-MLTR} = sum_{g', k', l'} Btilde^{(1)}_{t, xi_{i,t}, g'} *
- *     Btilde^{(2)}_{t, xi_{j,t}, k'} * B^{(3)}_{l, l'} *
- *     sum_{i' in B_{g', t-1}} sum_{j' in B_{k', t-1}} x_{i', j', l', t}
+ * Models 2 and 3) — sin cambios.
  */
 class BlockMLTREffect {
 public:
@@ -799,10 +1049,6 @@ public:
         return cached_M_[(((static_cast<std::size_t>(i) * N_ + j) * L_ + l) * T_eff_) + t_off];
     }
 
-    /**
-     * @brief Recomputes cached_M_ from current B1_slices_, B2_slices_, B3_, and partitions Pi_{0:T-1}.
-     * Resizes any slice whose (K_t, K_{t-1}) changed using prior mean initialization.
-     */
     void sync_dimensions_and_recompute(const std::vector<partitions::GnedinPartition>& parts) {
         if (static_cast<int>(parts.size()) != T_) {
             throw std::invalid_argument("BlockMLTREffect expects T time-indexed partitions");
@@ -844,10 +1090,6 @@ public:
         }
     }
 
-    /**
-     * @brief Exact row-wise Gaussian Gibbs updates for Btilde^{(1)}_t, Btilde^{(2)}_t (t >= t_start)
-     * and B^{(3)}, syncing dimensions with Pi_{0:T-1} and updating state.H incrementally.
-     */
     template <typename RNG>
     void update(const data::NetworkTensor& Y,
                 const std::vector<partitions::GnedinPartition>& parts,
@@ -856,8 +1098,6 @@ public:
         if (static_cast<int>(parts.size()) != T_) {
             throw std::invalid_argument("BlockMLTREffect expects T time-indexed partitions");
         }
-
-        // First synchronize slice dimensions and state.H if partitions changed K_t or K_{t-1}
         for (int t_off = 0; t_off < T_eff_; ++t_off) {
             const int t = t_start_ + t_off;
             const int Kt = parts[t].K();
@@ -868,11 +1108,9 @@ public:
                 B1_slices_[t_off].assign(static_cast<std::size_t>(Kt) * Kprev, 0.0);
                 B2_slices_[t_off].assign(static_cast<std::size_t>(Kt) * Kprev, 0.0);
             }
-            // Refresh cached_M_ for current assignments (handles both K changes and node moves)
             update_slice_and_H(t_off, parts[t], parts[t - 1], state);
         }
 
-        // Update Btilde^{(1)}_t and Btilde^{(2)}_t for each active time slice t
         for (int t_off = 0; t_off < T_eff_; ++t_off) {
             const int t = t_start_ + t_off;
             const auto& pi_t = parts[t];
@@ -881,7 +1119,6 @@ public:
             const int Kprev = pi_prev.K();
             const std::vector<double> X_bar = aggregate_covariates_slice(t_off, pi_prev);
 
-            // Contract mode 3: C3[gp, kp, l] = sum_{lp} B3(l, lp) * X_bar[gp, kp, lp]
             std::vector<double> C3(static_cast<std::size_t>(Kprev) * Kprev * L_, 0.0);
             for (int gp = 0; gp < Kprev; ++gp) {
                 for (int kp = 0; kp < Kprev; ++kp) {
@@ -896,8 +1133,6 @@ public:
                 }
             }
 
-            // 1. Update Btilde^{(1)}_t (Kt x Kprev)
-            // F1[(k, l), gp] = sum_{kp} Btilde2(k, kp) * C3[gp, kp, l]
             std::vector<double> F1(static_cast<std::size_t>(Kt) * L_ * Kprev, 0.0);
             for (int k = 0; k < Kt; ++k) {
                 for (int l = 0; l < L_; ++l) {
@@ -924,12 +1159,9 @@ public:
                 if (g < Kprev) {
                     rhs[g] = inv_var_B1_ * (1.0 / std::sqrt(static_cast<double>(std::min(Kt, Kprev))));
                 }
-
                 for (int i : pi_t.cluster_members(g)) {
                     for (int j = 0; j < N_; ++j) {
-                        if (i == j) {
-                            continue;
-                        }
+                        if (i == j) continue;
                         const int k = pi_t.assignment(j);
                         for (int l = 0; l < L_; ++l) {
                             const double w = state.omega(i, j, l, t);
@@ -962,8 +1194,6 @@ public:
             }
             update_slice_and_H(t_off, pi_t, pi_prev, state);
 
-            // 2. Update Btilde^{(2)}_t (Kt x Kprev)
-            // F2[(g, l), kp] = sum_{gp} Btilde1(g, gp) * C3[gp, kp, l]
             std::vector<double> F2(static_cast<std::size_t>(Kt) * L_ * Kprev, 0.0);
             for (int g = 0; g < Kt; ++g) {
                 for (int l = 0; l < L_; ++l) {
@@ -988,12 +1218,9 @@ public:
                 if (k < Kprev) {
                     rhs[k] = inv_var_B2_ * (1.0 / std::sqrt(static_cast<double>(std::min(Kt, Kprev))));
                 }
-
                 for (int j : pi_t.cluster_members(k)) {
                     for (int i = 0; i < N_; ++i) {
-                        if (i == j) {
-                            continue;
-                        }
+                        if (i == j) continue;
                         const int g = pi_t.assignment(i);
                         for (int l = 0; l < L_; ++l) {
                             const double w = state.omega(i, j, l, t);
@@ -1027,7 +1254,6 @@ public:
             update_slice_and_H(t_off, pi_t, pi_prev, state);
         }
 
-        // 3. Update shared layer matrix B^{(3)} (L x L) across all t >= t_start
         std::vector<std::vector<double>> F3_slices(T_eff_);
         for (int t_off = 0; t_off < T_eff_; ++t_off) {
             const int t = t_start_ + t_off;
@@ -1075,9 +1301,7 @@ public:
                 for (int i = 0; i < N_; ++i) {
                     const int g = pi_t.assignment(i);
                     for (int j = 0; j < N_; ++j) {
-                        if (i == j) {
-                            continue;
-                        }
+                        if (i == j) continue;
                         const int k = pi_t.assignment(j);
                         const double w = state.omega(i, j, l, t);
                         const double z = state.z(i, j, l, t, Y);
@@ -1115,10 +1339,6 @@ public:
         }
     }
 
-    /**
-     * @brief Computes candidate block-level predictor tensor Mtilde_{g, k, l} (Kt x Kt x L)
-     * at slice t_off for arbitrary Btilde1 (Kt x Kprev) and Btilde2 (Kt x Kprev).
-     */
     std::vector<double> compute_block_predictor_tensor(
         int t_off,
         int Kt,
@@ -1178,9 +1398,7 @@ private:
         for (int ip = 0; ip < N_; ++ip) {
             const int gp = pi_prev.assignment(ip);
             for (int jp = 0; jp < N_; ++jp) {
-                if (ip == jp) {
-                    continue;
-                }
+                if (ip == jp) continue;
                 const int kp = pi_prev.assignment(jp);
                 for (int lp = 0; lp < L_; ++lp) {
                     X_bar[(static_cast<std::size_t>(gp) * Kprev + kp) * L_ + lp] +=
@@ -1201,9 +1419,7 @@ private:
         for (int i = 0; i < N_; ++i) {
             const int g = pi_t.assignment(i);
             for (int j = 0; j < N_; ++j) {
-                if (i == j) {
-                    continue;
-                }
+                if (i == j) continue;
                 const int k = pi_t.assignment(j);
                 for (int l = 0; l < L_; ++l) {
                     const std::size_t m_idx =
@@ -1226,9 +1442,7 @@ private:
         for (int i = 0; i < N_; ++i) {
             const int g = pi_t.assignment(i);
             for (int j = 0; j < N_; ++j) {
-                if (i == j) {
-                    continue;
-                }
+                if (i == j) continue;
                 const int k = pi_t.assignment(j);
                 for (int l = 0; l < L_; ++l) {
                     const std::size_t m_idx =

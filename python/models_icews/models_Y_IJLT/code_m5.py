@@ -6,7 +6,7 @@ from sklearn.metrics import adjusted_rand_score
 import countdynamicblocknetworks._core as cdbn  # Ajusta si tu import es distinto
 
 
-def make_centered_block_matrix(K, diag_val=1.0, off_val=-0.7):
+def make_centered_block_matrix(K, diag_val=1.35, off_val=-0.85):
     """Construye una matriz de bloques KxK con restricción suma cero."""
     A = np.full((K, K), off_val, dtype=np.float64)
     np.fill_diagonal(A, diag_val)
@@ -14,12 +14,38 @@ def make_centered_block_matrix(K, diag_val=1.0, off_val=-0.7):
     return A
 
 
-def simulate_time_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=0.18, seed=123):
+def build_mltr_covariates(Y, t_start=1, n_lags=1, n_cov=1):
+    """
+    Construye el tensor de covariables X con forma (N, N, L, P, Q, T_eff)
+    en orden row-major (C) compatible con MLTREffect::X(i, j, l, p, q, t_off):
+      - p = 0..n_lags-1: rezago temporal log1p(Y_{t - (p+1)})
+      - q = 0..n_cov-1:  canales/covariables del modo 5 (ej. q=0: log1p(Y), q=1: indicador > 0)
+    """
+    N, _, L, T = Y.shape
+    T_eff = T - t_start
+    if t_start < n_lags:
+        raise ValueError(f"Se requiere t_start ({t_start}) >= n_lags ({n_lags})")
+
+    X = np.zeros((N, N, L, n_lags, n_cov, T_eff), dtype=np.float64)
+    for t_off in range(T_eff):
+        t = t_start + t_off
+        for p in range(n_lags):
+            Y_lag = Y[:, :, :, t - (p + 1)]
+            # Canal 0: conteo transformado log(1 + Y)
+            X[:, :, :, p, 0, t_off] = np.log1p(Y_lag)
+            # Canal 1 (si n_cov >= 2): indicador binario de arista activa
+            if n_cov >= 2:
+                X[:, :, :, p, 1, t_off] = (Y_lag > 0).astype(np.float64)
+            # Canales extra si n_cov > 2 (placeholder o tus propias covariables)
+            for q in range(2, n_cov):
+                X[:, :, :, p, q, t_off] = np.log1p(Y_lag)
+    return X
+
+
+def simulate_time_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=(0.18, 0.08), seed=123):
     """
     Escenario A: Comunidades que varían en el tiempo (PerTime verdadero).
-    - t = 0..2: 2 comunidades (0..7, 8..14)
-    - t = 3..4: 3 comunidades (0..4, 5..9, 10..14)
-    - t = 5..7: 3 comunidades con migración de nodos frontera
+    Soporta múltiples rezagos vía tupla/lista rho_ar.
     """
     rng = np.random.default_rng(seed)
 
@@ -30,7 +56,6 @@ def simulate_time_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=0.18, seed=1
         elif t <= 4:
             z = np.array([0] * 5 + [1] * 5 + [2] * 5, dtype=np.int32)
         else:
-            # Migración suave: 2 nodos pasan de 0->1 y 2 de 2->1
             z = np.array([0] * 3 + [1] * 9 + [2] * 3, dtype=np.int32)
         z_by_time.append(z)
 
@@ -48,7 +73,7 @@ def simulate_time_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=0.18, seed=1
     for t in range(T):
         zt = z_by_time[t]
         Kt = int(zt.max()) + 1
-        At = make_centered_block_matrix(Kt, diag_val=1.1, off_val=-0.8)
+        At = make_centered_block_matrix(Kt, diag_val=1.35, off_val=-0.85)
         for l in range(L):
             for i in range(N):
                 for j in range(N):
@@ -62,19 +87,18 @@ def simulate_time_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=0.18, seed=1
                         + a_in[j]
                         + At[zt[i], zt[j]]
                     )
-                    if t > 0:
-                        eta += rho_ar * np.log1p(Y[i, j, l, t - 1])
+                    for lag, rho in enumerate(rho_ar, start=1):
+                        if t >= lag:
+                            eta += rho * np.log1p(Y[i, j, l, t - lag])
                     p = 1.0 / (1.0 + np.exp(-eta))
                     Y[i, j, l, t] = rng.negative_binomial(r_true, 1.0 - p)
 
     return Y, z_by_time, r_true, mu0_true
 
 
-def simulate_layer_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=0.18, seed=456):
+def simulate_layer_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=(0.18, 0.08), seed=456):
     """
     Escenario B: Comunidades que varían entre capas (PerLayer verdadero).
-    - l = 0: 2 comunidades (0..7, 8..14)
-    - l = 1: 3 comunidades permutadas/partidas (0..4, 5..9, 10..14)
     """
     rng = np.random.default_rng(seed)
 
@@ -98,7 +122,7 @@ def simulate_layer_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=0.18, seed=
         for l in range(L):
             zl = z_by_layer[l]
             Kl = int(zl.max()) + 1
-            Al = make_centered_block_matrix(Kl, diag_val=1.1, off_val=-0.8)
+            Al = make_centered_block_matrix(Kl, diag_val=1.35, off_val=-0.85)
             for i in range(N):
                 for j in range(N):
                     if i == j:
@@ -111,8 +135,9 @@ def simulate_layer_varying_tensor(N=15, L=2, T=8, r_true=2.5, rho_ar=0.18, seed=
                         + a_in[j]
                         + Al[zl[i], zl[j]]
                     )
-                    if t > 0:
-                        eta += rho_ar * np.log1p(Y[i, j, l, t - 1])
+                    for lag, rho in enumerate(rho_ar, start=1):
+                        if t >= lag:
+                            eta += rho * np.log1p(Y[i, j, l, t - lag])
                     p = 1.0 / (1.0 + np.exp(-eta))
                     Y[i, j, l, t] = rng.negative_binomial(r_true, 1.0 - p)
 
@@ -184,9 +209,6 @@ def get_model_specs(base_seed=100):
 
 
 def compute_mean_ari(trace, spec, truth_list, truth_type, t_start=1):
-    """
-    Calcula el ARI medio en los slices activos (t >= t_start para PerTime o todos los l para PerLayer).
-    """
     if not spec["use_blocks"]:
         return np.nan
 
@@ -199,7 +221,6 @@ def compute_mean_ari(trace, spec, truth_list, truth_type, t_start=1):
                 for t in range(t_start, len(truth_list))
             ]
         else:
-            # Comparación cruzada: cada t contra la capa 0
             aris = [
                 adjusted_rand_score(truth_list[0], trace.partitions[s, t, :])
                 for s in range(S)
@@ -213,7 +234,6 @@ def compute_mean_ari(trace, spec, truth_list, truth_type, t_start=1):
                 for l in range(len(truth_list))
             ]
         else:
-            # Comparación cruzada: cada l contra el último instante T-1
             aris = [
                 adjusted_rand_score(truth_list[-1], trace.partitions[s, l, :])
                 for s in range(S)
@@ -222,14 +242,39 @@ def compute_mean_ari(trace, spec, truth_list, truth_type, t_start=1):
     return float(np.mean(aris))
 
 
-def run_scenario(title, Y, truth_list, truth_type, n_samples=200, burn_in=250, thin=2, base_seed=100):
+def run_scenario(
+    title,
+    Y,
+    truth_list,
+    truth_type,
+    n_lags=2,
+    n_cov=1,
+    sigma_B1=0.015,
+    sigma_B2=0.015,
+    sigma_B3=0.15,
+    n_samples=300,
+    burn_in=400,
+    thin=2,
+    base_seed=100,
+):
     N, _, L, T = Y.shape
+    t_start = max(1, n_lags)
     mask = make_holdout_mask(N, L, T, t_test=T - 1)
     specs = get_model_specs(base_seed=base_seed)
 
+    # Tensor 6D: (N, N, L, P, Q, T_eff)
+    custom_X = build_mltr_covariates(Y, t_start=t_start, n_lags=n_lags, n_cov=n_cov)
+
     print(f"\n{'#' * 92}")
     print(f"### {title}")
-    print(f"### Y shape={Y.shape}, total_events={Y.sum()}, max={Y.max()}, zeros={(Y == 0).mean():.2%}")
+    print(
+        f"### Y shape={Y.shape}, n_lags={n_lags}, n_cov={n_cov}, t_start={t_start}, "
+        f"sigma_B1={sigma_B1}, sigma_B2={sigma_B2}, sigma_B3={sigma_B3}, "
+        f"n_samples={n_samples}, burn_in={burn_in}"
+    )
+    print(
+        f"### total_events={Y.sum()}, max={Y.max()}, zeros={(Y == 0).mean():.2%}"
+    )
     print(f"{'#' * 92}")
 
     results = []
@@ -241,8 +286,17 @@ def run_scenario(title, Y, truth_list, truth_type, n_samples=200, burn_in=250, t
         cfg.use_mltr = spec["use_mltr"]
         cfg.use_block_mltr = False
         cfg.use_array_normal = False
-        cfg.t_start = 1
+        cfg.t_start = t_start
         cfg.gamma = 0.35
+
+        # Hiperparámetros 5-modo con regularización en B1, B2 y B3
+        cfg.sigma_B1 = sigma_B1
+        cfg.sigma_B2 = sigma_B2
+        cfg.sigma_B3 = sigma_B3
+        cfg.n_lags = n_lags
+        cfg.n_cov = n_cov
+        cfg.sigma_b4 = 0.5
+        cfg.sigma_B5 = 0.5
 
         if spec["partition_mode"] is not None:
             cfg.partition_mode = spec["partition_mode"]
@@ -255,7 +309,12 @@ def run_scenario(title, Y, truth_list, truth_type, n_samples=200, burn_in=250, t
         cfg.move_cfg.do_split_merge = spec["use_blocks"]
         cfg.move_cfg.fix_partitions = not spec["use_blocks"]
 
-        sampler = cdbn.TensorRegressionSampler(Y, config=cfg, seed=spec["seed"])
+        if spec["use_mltr"]:
+            sampler = cdbn.TensorRegressionSampler(
+                Y, config=cfg, seed=spec["seed"], custom_X=custom_X
+            )
+        else:
+            sampler = cdbn.TensorRegressionSampler(Y, config=cfg, seed=spec["seed"])
 
         if spec["use_blocks"]:
             rng = np.random.default_rng(spec["seed"] + 500)
@@ -269,12 +328,24 @@ def run_scenario(title, Y, truth_list, truth_type, n_samples=200, burn_in=250, t
 
         ari = compute_mean_ari(trace, spec, truth_list, truth_type, t_start=cfg.t_start)
         ev = trace.eval
-        k_mean = np.round(trace.K.mean(axis=0), 2) if spec["use_blocks"] else np.array([1.0])
+
+        if not spec["use_blocks"]:
+            k_mean = np.array([1.0])
+        elif spec["partition_mode"] == cdbn.PartitionIndexingMode.PerTime:
+            k_mean = np.round(trace.K[:, cfg.t_start:].mean(axis=0), 2)
+        else:
+            k_mean = np.round(trace.K.mean(axis=0), 2)
+
+        extra = ""
+        if spec["use_mltr"] and trace.b4.size > 0 and trace.B5.size > 0:
+            b4_mean = np.round(trace.b4.mean(axis=0), 3)
+            B5_mean = np.round(trace.B5.mean(axis=0), 3)
+            extra = f" | b4={b4_mean} | B5={B5_mean}"
 
         print(
             f"[{spec['short']}] {elapsed:5.1f}s | WAIC={ev.waic:7.2f} (p={ev.p_waic:5.1f}) | "
             f"test_lpd={ev.test_lpd:7.2f} | RMSE={ev.test_rmse:.3f} | "
-            f"r={trace.r.mean():.2f} (ESS={trace.r_ess:4.1f}) | ARI={ari:.3f} | K={k_mean}"
+            f"r={trace.r.mean():.2f} (ESS={trace.r_ess:4.1f}) | ARI={ari:.3f} | K={k_mean}{extra}"
         )
         results.append({"spec": spec, "trace": trace, "ari": ari, "elapsed": elapsed})
 
@@ -294,7 +365,6 @@ def plot_comparison(res_time, res_layer):
         waics = [r["trace"].eval.waic for r in results]
         rmses = [r["trace"].eval.test_rmse for r in results]
 
-        # Col 0: WAIC
         ax = axes[row, 0]
         ax.bar(labels, waics, color=colors)
         ax.set_title(f"{label}\nWAIC (menor es mejor)", fontsize=10)
@@ -303,7 +373,6 @@ def plot_comparison(res_time, res_layer):
         for i, w in enumerate(waics):
             ax.text(i, w + pad * 0.1, f"{w:.0f}", ha="center", va="bottom", fontsize=8)
 
-        # Col 1: RMSE
         ax = axes[row, 1]
         ax.bar(labels, rmses, color=colors)
         ax.set_title(f"{label}\nRMSE hold-out", fontsize=10)
@@ -311,13 +380,11 @@ def plot_comparison(res_time, res_layer):
         for i, rm in enumerate(rmses):
             ax.text(i, rm + 0.05, f"{rm:.2f}", ha="center", va="bottom", fontsize=8)
 
-        # Col 2: PSM de M5.4 (PerLayer)
         tr_54 = results[3]["trace"]
         im1 = axes[row, 2].imshow(tr_54.psm[psm_m54_idx], vmin=0.0, vmax=1.0, cmap="viridis")
         axes[row, 2].set_title(f"PSM M5.4 (l={psm_m54_idx})\nARI={results[3]['ari']:.3f}", fontsize=10)
         fig.colorbar(im1, ax=axes[row, 2], fraction=0.046, pad=0.04)
 
-        # Col 3: PSM de M5.5 (PerTime)
         tr_55 = results[4]["trace"]
         im2 = axes[row, 3].imshow(tr_55.psm[psm_m55_idx], vmin=0.0, vmax=1.0, cmap="viridis")
         axes[row, 3].set_title(f"PSM M5.5 (t=T-1)\nARI={results[4]['ari']:.3f}", fontsize=10)
@@ -328,21 +395,35 @@ def plot_comparison(res_time, res_layer):
 
 
 def main():
-    Y_time, z_time, _, _ = simulate_time_varying_tensor()
+    Y_time, z_time, _, _ = simulate_time_varying_tensor(rho_ar=(0.18, 0.08))
     res_time = run_scenario(
         "ESCENARIO A: Comunidades variables en el tiempo (PerTime verdadero)",
         Y_time,
         z_time,
         truth_type="time",
+        n_lags=2,
+        n_cov=1,
+        sigma_B1=0.015,
+        sigma_B2=0.015,
+        sigma_B3=0.15,
+        n_samples=300,
+        burn_in=400,
         base_seed=100,
     )
 
-    Y_layer, z_layer, _, _ = simulate_layer_varying_tensor()
+    Y_layer, z_layer, _, _ = simulate_layer_varying_tensor(rho_ar=(0.18, 0.08))
     res_layer = run_scenario(
         "ESCENARIO B: Comunidades variables en las capas (PerLayer verdadero)",
         Y_layer,
         z_layer,
         truth_type="layer",
+        n_lags=2,
+        n_cov=1,
+        sigma_B1=0.015,
+        sigma_B2=0.015,
+        sigma_B3=0.15,
+        n_samples=300,
+        burn_in=400,
         base_seed=200,
     )
 

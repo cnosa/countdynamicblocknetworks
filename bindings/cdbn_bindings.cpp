@@ -510,6 +510,10 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("sigma_B2", &cdbn::inference::TensorRegressionConfig::sigma_B2)
         .def_readwrite("rho_B3", &cdbn::inference::TensorRegressionConfig::rho_B3)
         .def_readwrite("sigma_B3", &cdbn::inference::TensorRegressionConfig::sigma_B3)
+        .def_readwrite("n_lags", &cdbn::inference::TensorRegressionConfig::n_lags)
+        .def_readwrite("n_cov", &cdbn::inference::TensorRegressionConfig::n_cov)
+        .def_readwrite("sigma_b4", &cdbn::inference::TensorRegressionConfig::sigma_b4)
+        .def_readwrite("sigma_B5", &cdbn::inference::TensorRegressionConfig::sigma_B5)
         .def_readwrite("nu1", &cdbn::inference::TensorRegressionConfig::nu1)
         .def_readwrite("nu2", &cdbn::inference::TensorRegressionConfig::nu2)
         .def_readwrite("nu3", &cdbn::inference::TensorRegressionConfig::nu3)
@@ -584,6 +588,12 @@ PYBIND11_MODULE(_core, m) {
         })
         .def_property_readonly("B3", [](const cdbn::inference::TensorRegressionTrace& tr) {
             return vec_to_3d_numpy(tr.B3, tr.L, tr.L);
+        })
+        .def_property_readonly("b4", [](const cdbn::inference::TensorRegressionTrace& tr) {
+            return vec_to_2d_numpy(tr.b4);
+        })
+        .def_property_readonly("B5", [](const cdbn::inference::TensorRegressionTrace& tr) {
+            return vec_to_2d_numpy(tr.B5);
         })
         .def_property_readonly("B1_block", [](const cdbn::inference::TensorRegressionTrace& tr) {
             py::list outer;
@@ -672,18 +682,35 @@ PYBIND11_MODULE(_core, m) {
                  if (!X_obj.is_none()) {
                      auto X_arr = X_obj.cast<
                          py::array_t<double, py::array::c_style | py::array::forcecast>>();
-                     if (X_arr.ndim() != 4 ||
-                         X_arr.shape(0) != tensor.N() ||
-                         X_arr.shape(1) != tensor.N() ||
-                         X_arr.shape(2) != tensor.L() ||
-                         X_arr.shape(3) != (tensor.T() - cfg.t_start)) {
-                         throw std::invalid_argument(
-                             "X must be a 4D array of shape (N, N, L, T - t_start)");
-                     }
-                     const std::size_t total =
+                     const int T_eff = tensor.T() - cfg.t_start;
+                     const std::size_t expected_total =
                          static_cast<std::size_t>(tensor.N()) * tensor.N() * tensor.L() *
-                         (tensor.T() - cfg.t_start);
-                     custom_X.assign(X_arr.data(), X_arr.data() + total);
+                         cfg.n_lags * cfg.n_cov * T_eff;
+
+                     bool valid_shape = false;
+                     if (X_arr.ndim() == 4) {
+                         valid_shape = (cfg.n_lags == 1 && cfg.n_cov == 1 &&
+                                        X_arr.shape(0) == tensor.N() &&
+                                        X_arr.shape(1) == tensor.N() &&
+                                        X_arr.shape(2) == tensor.L() &&
+                                        X_arr.shape(3) == T_eff);
+                     } else if (X_arr.ndim() == 6) {
+                         valid_shape = (X_arr.shape(0) == tensor.N() &&
+                                        X_arr.shape(1) == tensor.N() &&
+                                        X_arr.shape(2) == tensor.L() &&
+                                        X_arr.shape(3) == cfg.n_lags &&
+                                        X_arr.shape(4) == cfg.n_cov &&
+                                        X_arr.shape(5) == T_eff);
+                     } else if (X_arr.ndim() == 1) {
+                         valid_shape = (static_cast<std::size_t>(X_arr.size()) == expected_total);
+                     }
+
+                     if (!valid_shape) {
+                         throw std::invalid_argument(
+                             "X must have shape (N, N, L, P, Q, T_eff), flattened 1D of matching size, "
+                             "or (N, N, L, T_eff) when n_lags=1 and n_cov=1");
+                     }
+                     custom_X.assign(X_arr.data(), X_arr.data() + expected_total);
                  }
                  return new cdbn::inference::TensorRegressionSampler(
                      tensor, cfg, seed, std::move(custom_X));
@@ -691,7 +718,7 @@ PYBIND11_MODULE(_core, m) {
              py::arg("Y"),
              py::arg("config") = cdbn::inference::TensorRegressionConfig{},
              py::arg("seed") = 42,
-             py::arg("X") = py::none())
+             py::arg("custom_X") = py::none())
         .def_property_readonly("psi_L", &cdbn::inference::TensorRegressionSampler::psi_L)
         .def_property_readonly("psi_T", &cdbn::inference::TensorRegressionSampler::psi_T)
         .def_property_readonly("num_partitions",

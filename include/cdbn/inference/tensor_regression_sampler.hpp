@@ -74,13 +74,17 @@ struct TensorRegressionConfig {
     double sigma_alpha = 1.0;
     double sigma_delta = 1.0;
 
-    // MLTR priors
+    // MLTR priors (5-mode general form: B1, B2, B3, b4, B5)
     double rho_B1 = -1.0;
     double sigma_B1 = 0.25;
     double rho_B2 = -1.0;
     double sigma_B2 = 0.25;
     double rho_B3 = 1.0;
     double sigma_B3 = 0.5;
+    int n_lags = 1;
+    int n_cov = 1;
+    double sigma_b4 = 0.5;
+    double sigma_B5 = 0.5;
 
     // Array-Normal Inverse-Wishart priors & PCG tolerances
     double nu1 = -1.0;
@@ -113,6 +117,8 @@ struct TensorRegressionTrace {
     std::vector<std::vector<double>> B1;                    // [sample][N * N]
     std::vector<std::vector<double>> B2;                    // [sample][N * N]
     std::vector<std::vector<double>> B3;                    // [sample][L * L]
+    std::vector<std::vector<double>> b4;                    // [sample][P]
+    std::vector<std::vector<double>> B5;                    // [sample][Q]
     std::vector<std::vector<std::vector<double>>> B1_block; // [sample][t_off][K_t * K_{t-1}]
     std::vector<std::vector<std::vector<double>>> B2_block; // [sample][t_off][K_t * K_{t-1}]
     std::vector<std::vector<double>> U;                     // [sample][N * N * L * T_eff]
@@ -159,12 +165,19 @@ public:
         if (cfg_.use_block_mltr && cfg_.partition_mode != predictors::PartitionIndexingMode::PerTime) {
             throw std::invalid_argument("Block-MLTR requires partition_mode = PerTime");
         }
+        if (cfg_.n_lags < 1 || cfg_.n_cov < 1) {
+            throw std::invalid_argument("MLTR requires n_lags >= 1 and n_cov >= 1");
+        }
 
         std::vector<double> X_buf = std::move(custom_X);
         if ((cfg_.use_mltr || cfg_.use_block_mltr) && X_buf.empty()) {
-            if (cfg_.t_start < 1) {
+            if (cfg_.t_start < cfg_.n_lags) {
                 throw std::invalid_argument(
-                    "Default lag-1 covariates X_t = log(Y_{t-1} + 1) require t_start >= 1");
+                    "Default lagged covariates require t_start >= n_lags");
+            }
+            if (cfg_.n_lags > 1 || cfg_.n_cov > 1) {
+                throw std::invalid_argument(
+                    "When n_lags > 1 or n_cov > 1, pass custom_X explicitly with shape (N, N, L, P, Q, T_eff)");
             }
             X_buf = Y_.compute_lagged_log_covariates();
         }
@@ -172,7 +185,8 @@ public:
         if (cfg_.use_mltr) {
             mltr_ = std::make_unique<predictors::MLTREffect>(
                 Y_.N(), Y_.L(), Y_.T(), std::move(X_buf), cfg_.t_start,
-                cfg_.rho_B1, cfg_.sigma_B1, cfg_.rho_B2, cfg_.sigma_B2, cfg_.rho_B3, cfg_.sigma_B3);
+                cfg_.rho_B1, cfg_.sigma_B1, cfg_.rho_B2, cfg_.sigma_B2, cfg_.rho_B3, cfg_.sigma_B3,
+                cfg_.n_lags, cfg_.n_cov, cfg_.sigma_b4, cfg_.sigma_B5);
         } else if (cfg_.use_block_mltr) {
             block_mltr_ = std::make_unique<predictors::BlockMLTREffect>(
                 Y_.N(), Y_.L(), Y_.T(), std::move(X_buf), cfg_.t_start,
@@ -311,6 +325,8 @@ public:
         trace.B1.reserve(n_samples);
         trace.B2.reserve(n_samples);
         trace.B3.reserve(n_samples);
+        trace.b4.reserve(n_samples);
+        trace.B5.reserve(n_samples);
         trace.B1_block.reserve(n_samples);
         trace.B2_block.reserve(n_samples);
         trace.U.reserve(n_samples);
@@ -360,6 +376,8 @@ public:
                 trace.B1.push_back(mltr_->B1());
                 trace.B2.push_back(mltr_->B2());
                 trace.B3.push_back(mltr_->B3());
+                trace.b4.push_back(mltr_->b4());
+                trace.B5.push_back(mltr_->B5());
             } else if (block_mltr_) {
                 trace.B1_block.push_back(block_mltr_->B1_slices());
                 trace.B2_block.push_back(block_mltr_->B2_slices());
